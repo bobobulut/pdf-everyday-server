@@ -1146,7 +1146,7 @@ def repair_pdf(pdf: UploadFile = File(...)):
         recovered = len(saved)
         if not recovered:
             raise HTTPException(400, "PDF açılamadı veya çok fazla hasar görmüş.")
-        data = saved.tobytes(garbage=3, deflate=True)
+        data = saved.tobytes(garbage=4, deflate=True, deflate_fonts=True)
         saved.close()
     doc.close()
     log.info("Repair")
