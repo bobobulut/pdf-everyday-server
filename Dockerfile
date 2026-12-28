@@ -9,6 +9,7 @@ FROM python:3.11-slim
 #                           headless soffice ile; gereksiz GUI/java paketleri
 #                           hariç tutulur (imaj boyutunu sınırlamak için)
 #   fonts-dejavu/-liberation : Office belgelerinde tutarlı font render'ı
+#   fonts-crosextra-*      : Calibri ve Cambria ile aynı genişlikte yazı tipleri (fonts.conf)
 #   fonts-noto-cjk         : Japonca, Çince ve Korece Office belgeleri
 RUN apt-get update && apt-get install -y --no-install-recommends \
     tesseract-ocr \
@@ -34,6 +35,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libreoffice-impress-nogui \
     fonts-dejavu \
     fonts-liberation \
+    fonts-crosextra-carlito \
+    fonts-crosextra-caladea \
     fonts-noto-cjk \
     && rm -rf /var/lib/apt/lists/*
 
@@ -44,7 +47,7 @@ COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Proje dosyalarını kopyala
-COPY main.py ocr_engine.py LICENSE ./
+COPY main.py ocr_engine.py fonts.conf LICENSE ./
 
 EXPOSE 8000
 

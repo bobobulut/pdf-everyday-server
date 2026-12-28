@@ -4,11 +4,13 @@ main.py — PDF Tools Web Service
 """
 
 import asyncio
+import csv
 import email
 import email.policy
 import functools
 import html
 import io
+import itertools
 import json
 import logging
 import math
@@ -599,7 +601,7 @@ def pdf_to_html(pdf: UploadFile = File(...)):
 
 
 # UTF-8 olmayan metin dosyalarında sayfanın diline göre denenecek yaygın kodlama
-_LEGACY_ENCODINGS = {"ja": "cp932", "ko": "cp949", "zh": "gb18030", "zh-tw": "cp950"}
+_LEGACY_ENCODINGS = {"tr": "cp1254", "ja": "cp932", "ko": "cp949", "zh": "gb18030", "zh-tw": "cp950"}
 
 
 def _decode_text(content: bytes, lang: str) -> str:
@@ -611,7 +613,7 @@ def _decode_text(content: bytes, lang: str) -> str:
                 return content.decode(enc)
             except UnicodeDecodeError:
                 pass
-    return content.decode("latin-1", errors="replace")
+    return content.decode("cp1252", errors="replace")
 
 
 @app.post("/tools/text-to-pdf")
@@ -825,6 +827,7 @@ def epub_to_pdf(epub: UploadFile = File(...)):
 
 # ── Office → PDF (LibreOffice headless) ──────────────────────────────────────
 _SOFFICE_BIN = shutil.which("soffice") or shutil.which("libreoffice")
+_FONTS_CONF = str(Path(__file__).with_name("fonts.conf"))
 _OFFICE_EXTS = {
     ".docx", ".doc", ".odt", ".rtf",
     ".xlsx", ".xls", ".ods", ".csv",
@@ -832,35 +835,61 @@ _OFFICE_EXTS = {
 }
 
 
-def _soffice_to_pdf(content: bytes, suffix: str, stem: str = "") -> bytes:
+def _csv_filter(text: str) -> str:
+    """LibreOffice'e CSV'nin ayracını söyler; söylenmezse yalnızca virgülü ayraç sayar.
+
+    Bütün sütunlar metin olarak alınır, "1.250,00" ve "007" dosyada yazıldığı gibi kalır.
+    """
+    def columns(sep):
+        rows = [len(row) for row in itertools.islice(csv.reader(io.StringIO(text), delimiter=sep), 50) if row]
+        usual = max(set(rows), key=rows.count, default=1)
+        return (rows.count(usual) if usual > 1 else 0), usual
+
+    sep = max(",;\t|", key=columns)
+    count = min(max(map(len, csv.reader(io.StringIO(text), delimiter=sep)), default=1), 1024)
+    return f"CSV:{ord(sep)},34,76,1," + "/".join(f"{i}/2" for i in range(1, count + 1))
+
+
+def _soffice_to_pdf(content: bytes, suffix: str, stem: str = "", lang: str = "en") -> bytes:
     """LibreOffice headless ile bir Office belgesini PDF'e dönüştürür."""
     if not _SOFFICE_BIN:
         raise HTTPException(503, "Office dönüştürme şu an kullanılamıyor.")
-    with tempfile.TemporaryDirectory() as d:
-        # CSV'de dosya adı sayfa adı olur ve PDF'in üst bilgisine yazılır
-        name = re.sub(r"[^\w -]", "", stem)[:31].strip(" -") or "document"
-        src = os.path.join(d, name + suffix)
-        with open(src, "wb") as f:
-            f.write(content)
-        # soffice yazılabilir bir HOME profili ister; geçici dizini kullan
-        env = {**os.environ, "HOME": d, "LC_ALL": "C.UTF-8"}
+    # CSV'de dosya adı sayfa adı olur ve PDF'in üst bilgisine yazılır
+    name = re.sub(r"[^\w -]", "", stem)[:31].strip(" -") or "document"
+    options = []
+    if suffix == ".csv":
+        text = _decode_text(content, lang)
+        content = text.encode("utf-8")
         try:
-            subprocess.run(
-                [_SOFFICE_BIN, "--headless", "--norestore", "--nologo",
-                 "--convert-to", "pdf", "--outdir", d, src],
-                capture_output=True, timeout=120, env=env, check=False,
-            )
-        except subprocess.TimeoutExpired:
-            raise HTTPException(504, "Dönüştürme zaman aşımına uğradı.")
-        out = os.path.join(d, name + ".pdf")
-        if not os.path.exists(out) or os.path.getsize(out) == 0:
-            raise HTTPException(422, "Belge PDF'e dönüştürülemedi. Dosya bozuk olabilir.")
-        with open(out, "rb") as f:
-            return f.read()
+            options = ["--infilter=" + _csv_filter(text)]
+        except csv.Error:
+            pass  # biçimi tanınmayan dosyayı LibreOffice kendi bildiği gibi açar
+    # soffice nadiren hiçbir dosya üretmeden çıkar; aynı belge ikinci seferde dönüşür
+    for attempt in (1, 2):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, name + suffix)
+            with open(src, "wb") as f:
+                f.write(content)
+            # soffice yazılabilir bir HOME profili ister; geçici dizini kullan
+            env = {**os.environ, "HOME": d, "LC_ALL": "C.UTF-8", "FONTCONFIG_FILE": _FONTS_CONF}
+            try:
+                run = subprocess.run(
+                    [_SOFFICE_BIN, "--headless", "--norestore", "--nologo", *options,
+                     "--convert-to", "pdf", "--outdir", d, src],
+                    capture_output=True, timeout=120, env=env, check=False,
+                )
+            except subprocess.TimeoutExpired:
+                raise HTTPException(504, "Dönüştürme zaman aşımına uğradı.")
+            out = os.path.join(d, name + ".pdf")
+            if os.path.exists(out) and os.path.getsize(out) > 0:
+                with open(out, "rb") as f:
+                    return f.read()
+            log.warning(f"soffice PDF üretmedi | deneme {attempt} | çıkış kodu {run.returncode}")
+    raise HTTPException(422, "Belge PDF'e dönüştürülemedi. Dosya bozuk olabilir.")
 
 
 @app.post("/tools/office-to-pdf")
-async def office_to_pdf(file: UploadFile = File(...)):
+async def office_to_pdf(file: UploadFile = File(...), lang: str = Form("en")):
     """Word / Excel / PowerPoint (ve ODF/RTF/CSV) belgelerini PDF'e dönüştürür."""
     name = (file.filename or "").lower()
     ext = os.path.splitext(name)[1]
@@ -870,7 +899,7 @@ async def office_to_pdf(file: UploadFile = File(...)):
     if len(content) > 50 * 1024 * 1024:
         raise HTTPException(413, "Dosya 50 MB sınırını aşıyor.")
     stem = Path(file.filename).stem
-    pdf_bytes = await asyncio.to_thread(_soffice_to_pdf, content, ext, stem)
+    pdf_bytes = await asyncio.to_thread(_soffice_to_pdf, content, ext, stem, lang)
     log.info(f"Office→PDF | {len(pdf_bytes)} bayt")
     return Response(
         content=pdf_bytes,
