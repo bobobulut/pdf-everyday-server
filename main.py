@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 import zipfile
 from html.parser import HTMLParser
 from pathlib import Path
@@ -53,7 +54,7 @@ app.add_middleware(
     allow_origin_regex=os.environ.get("ALLOWED_ORIGIN_REGEX") or None,
     allow_methods=["POST", "GET"],
     allow_headers=["*"],
-    expose_headers=["X-Unsearched-Pages", "X-Recovered-Pages"],
+    expose_headers=["X-Unsearched-Pages", "X-Unread-Images", "X-Recovered-Pages"],
 )
 
 # ── Yardımcı Fonksiyonlar ─────────────────────────────────────────────────────
@@ -1595,12 +1596,64 @@ def _find_quads(page: fitz.Page, term: str, case_sensitive: bool) -> list:
     return [q for q in quads if not only_case_differs(q)]
 
 
+def _ocr_image_areas(page: fitz.Page, lang: str, cache: dict, deadline: float) -> tuple:
+    """Sayfadaki resimlerin görünen halini OCR'dan geçirir: ([(OCR belgesi, sayfaya çeviren matris)], hepsi okundu mu).
+
+    Yan duran resim hem göründüğü yönde hem de kendi yönünde okunur.
+    """
+    import pytesseract
+    from PIL import Image as PILImage
+
+    areas, complete = [], True
+    for info in page.get_image_info(xrefs=True):
+        area = (fitz.Rect(info["bbox"]) * page.rotation_matrix) & page.rect
+        # Çizgi ve simge boyutundaki resimlerde okunacak yazı olmaz
+        if area.is_empty or area.width < 24 or area.height < 6:
+            continue
+        clip = (area + (-6, -6, 6, 6)) & page.rect
+        # Her sayfada yinelenen logo bir kez okunur
+        place = [round(v, 1) for v in (*info["transform"][:4], clip.width, clip.height)]
+        key = (info["xref"], page.rotation, *place) if info["xref"] else None
+        docs = cache.get(key) if key else None
+        if docs is None:
+            pix = page.get_pixmap(dpi=250, clip=clip, colorspace=fitz.csRGB)
+            img = PILImage.frombytes("RGB", (pix.width, pix.height), pix.samples)
+            m = fitz.Matrix(info["transform"]) * page.rotation_matrix
+            turned = round(math.degrees(math.atan2(m.b, m.a)) / 90) * 90 % 360
+            docs, failed = [], False
+            for angle in {0, turned}:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return areas, False
+                # Yazısız, karmaşık bir fotoğraf bütün süreyi harcamasın
+                try:
+                    data = pytesseract.image_to_pdf_or_hocr(
+                        img.rotate(angle, expand=True), extension="pdf", lang=tess_lang(lang),
+                        config="--dpi 250 --psm 11", timeout=min(left, 8))
+                except Exception as e:
+                    log.warning(f"Karartma: sayfa {page.number + 1} resim OCR hatası: {e}")
+                    complete, failed = False, True
+                    continue
+                docs.append((angle, fitz.open("pdf", data)))
+            if key and not failed:
+                cache[key] = docs
+        for angle, doc in docs:
+            w, h = clip.width, clip.height
+            back = {0: fitz.Matrix(1, 1), 90: fitz.Matrix(0, 1, -1, 0, w, 0),
+                    180: fitz.Matrix(-1, 0, 0, -1, w, h), 270: fitz.Matrix(0, -1, 1, 0, 0, h)}[angle]
+            scale = (h if angle % 180 else w) / doc[0].rect.width
+            areas.append((doc, fitz.Matrix(scale, scale) * back
+                          * fitz.Matrix(1, 0, 0, 1, clip.x0, clip.y0) * page.derotation_matrix))
+    return areas, complete
+
+
 @app.post("/tools/redact-pdf")
 @_pdf_job
 def redact_pdf(
     pdf: UploadFile = File(...),
     terms: str = Form(...),        # virgülle ayrılmış kelimeler/ifadeler
     case_sensitive: bool = Form(False),
+    lang: str = Form("en"),
 ):
     """Belirtilen metinlerin tüm geçişlerini PDF'ten kalıcı olarak karartır/siler."""
     term_list = [t.strip() for t in terms.split(",") if t.strip()]
@@ -1609,6 +1662,8 @@ def redact_pdf(
     doc = _validate_pdf(pdf.file.read())
     total_hits = 0
     unsearched = [pg.number + 1 for pg in doc if _is_scanned(pg)]
+    unread_images = []
+    image_ocr, deadline = {}, time.monotonic() + 25
     for pg in doc:
         # Tesseract'ın görünmez metni görüntüdeki kelimeden bir harf kadar kısadır;
         # genişletilmezse son harf açıkta kalır.
@@ -1627,6 +1682,19 @@ def redact_pdf(
                     q = r + (-pad, 0, pad, 0)
                 pg.add_redact_annot(q, fill=(0, 0, 0))
                 total_hits += 1
+        # Metin sayfasındaki resimlerde (ekran görüntüsü, kaşe, kartvizit) de yazı olabilir
+        if not ocr_layer and pg.number + 1 not in unsearched:
+            areas, complete = _ocr_image_areas(pg, lang, image_ocr, deadline)
+            if not complete:
+                unread_images.append(pg.number + 1)
+            for ocr_doc, to_page in areas:
+                for term in term_list:
+                    for q in _find_quads(ocr_doc[0], term, case_sensitive):
+                        # OCR kutusu dardır: son harf ve satırın altına inen kuyruklar için pay bırakılır
+                        pad = 0.2 * q.rect.height
+                        r = (q.rect + (-pad, -pad, 4 * pad, pad)) * to_page
+                        pg.add_redact_annot(r, fill=(0, 0, 0))
+                        total_hits += 1
         if total_hits:
             # PIXELS: metin bir görselin üstündeyse (OCR'lı tarama) görüntüdeki yazı da silinir
             pg.apply_redactions(images=fitz.PDF_REDACT_IMAGE_PIXELS)
@@ -1639,6 +1707,8 @@ def redact_pdf(
     if unsearched:
         # Bu sayfalarda arama yapılamadı; site kullanıcıyı uyarır.
         response.headers["X-Unsearched-Pages"] = ",".join(map(str, unsearched))
+    if unread_images:
+        response.headers["X-Unread-Images"] = ",".join(map(str, unread_images))
     return response
 
 
