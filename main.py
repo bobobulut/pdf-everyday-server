@@ -36,7 +36,7 @@ from fastapi.responses import (
     StreamingResponse,
 )
 
-from ocr_engine import FITZ_LOCK, pdf_ara, active_engine
+from ocr_engine import FITZ_LOCK, pdf_ara, active_engine, tess_lang
 
 logging.basicConfig(level=logging.INFO)
 # Gizlilik: dosya adı, arama terimi veya belge içeriği LOGLANMAZ (sitede böyle söz veriyoruz).
@@ -196,6 +196,7 @@ def _parse_page_order(pages_str: str, total: int) -> list:
 async def ara(
     pdf: UploadFile = File(...),
     kodlar: str = Form(...),
+    lang: str = Form("en"),      # sayfanın dili: OCR'ın hangi yazıyı okuyacağını belirler
 ):
     """PDF içinde kod/metin arar — canlı SSE akışıyla sonuç gönderir."""
     if not pdf.filename or not pdf.filename.lower().endswith(".pdf"):
@@ -236,7 +237,7 @@ async def ara(
             )
 
         future = loop.run_in_executor(
-            None, pdf_ara, icerik, kod_listesi, progress_cb, found_cb
+            None, pdf_ara, icerik, kod_listesi, progress_cb, found_cb, lang
         )
 
         while not future.done():
@@ -480,17 +481,30 @@ def pdf_to_html(pdf: UploadFile = File(...)):
     )
 
 
+# UTF-8 olmayan metin dosyalarında sayfanın diline göre denenecek yaygın kodlama
+_LEGACY_ENCODINGS = {"ja": "cp932", "ko": "cp949", "zh": "gb18030", "zh-tw": "cp950"}
+
+
+def _decode_text(content: bytes, lang: str) -> str:
+    if content.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return content.decode("utf-16", errors="replace")
+    for enc in ("utf-8-sig", _LEGACY_ENCODINGS.get(lang)):
+        if enc:
+            try:
+                return content.decode(enc)
+            except UnicodeDecodeError:
+                pass
+    return content.decode("latin-1", errors="replace")
+
+
 @app.post("/tools/text-to-pdf")
 @_pdf_job
-def text_to_pdf(txt: UploadFile = File(...)):
+def text_to_pdf(txt: UploadFile = File(...), lang: str = Form("en")):
     """Düz metin (.txt) dosyasını sayfalanmış A4 PDF'e dönüştürür."""
     content = txt.file.read()
     if len(content) > 10 * 1024 * 1024:
         raise HTTPException(413, "Metin dosyası 10 MB sınırını aşıyor.")
-    try:
-        text = content.decode("utf-8")
-    except UnicodeDecodeError:
-        text = content.decode("latin-1", errors="replace")
+    text = _decode_text(content, lang)
     if not text.strip():
         raise HTTPException(400, "Dosya boş veya okunamadı.")
 
@@ -507,8 +521,55 @@ def text_to_pdf(txt: UploadFile = File(...)):
     )
 
 
+# PDF okuyucuların yerleşik Çince/Japonca/Korece yazı tipleri (dosyaya gömülmez)
+_CID_FONTS = {"ja": "japan", "ko": "korea", "zh": "china-s", "zh-tw": "china-t"}
+
+
+def _add_cjk_text_layer(page, data: dict, scale: float, lang: str) -> None:
+    """Tesseract kelimelerini satır satır görünmez metin olarak sayfaya yazar.
+
+    Tesseract'ın kendi PDF çıktısı bu dillerde karakterlerin arasına boşluk koyar;
+    PDF okuyucuda "契約書" araması bu yüzden sonuç vermez.
+    """
+    lines: dict = {}
+    for k, word in enumerate(data["text"]):
+        if word.strip() and float(data["conf"][k]) >= 0:
+            key = (data["block_num"][k], data["par_num"][k], data["line_num"][k])
+            lines.setdefault(key, []).append(
+                (data["left"][k], data["top"][k], data["width"][k], data["height"][k], word.strip()))
+    for words in lines.values():
+        size = max(max(w[3] for w in words) * scale, 4)
+        bottom = max(w[1] + w[3] for w in words) * scale
+        for k, (left, _, width, _, word) in enumerate(words):
+            # Her kelime görüntüdeki yerine yazılır ve bir sonrakinin başına kadar uzatılır:
+            # arada boşluk kalmadığı için PDF okuyucu satırı bölmeden arar ve kopyalar.
+            x0, x1, text = left, left + width, word
+            if k + 1 < len(words):
+                following = words[k + 1]
+                gap = (following[0] - x1) * scale
+                # Korece kelimeleri boşlukla ayırır; gerçek boşluk harf arasından geniştir
+                if (word.isascii() and following[4].isascii()) or (lang == "ko" and gap > size * 0.3):
+                    text += " "
+                if gap < size * 2:
+                    x1 = following[0]
+            fontname = "helv" if word.isascii() else _CID_FONTS[lang]
+            natural = fitz.Font(fontname).text_length(text, fontsize=size)
+            if natural <= 0 or x1 <= x0:
+                continue
+            # Koordinatlar görünen sayfaya göredir; döndürülmüş sayfada ters çevrilir
+            origin = fitz.Point(x0 * scale, bottom - size * 0.12) * page.derotation_matrix
+            stretch = _line_stretch((x1 - x0) * scale / natural, page.rotation)
+            page.insert_text(origin, text, fontname=fontname, fontsize=size,
+                             render_mode=3, rotate=page.rotation, morph=(origin, stretch))
+
+
+def _line_stretch(ratio: float, rotation: int):
+    """Satırı yazı yönünde, görüntüdeki genişliğine uyacak şekilde ölçekler."""
+    return fitz.Matrix(1, ratio) if rotation in (90, 270) else fitz.Matrix(ratio, 1)
+
+
 @app.post("/tools/ocr-pdf")
-def ocr_pdf_searchable(pdf: UploadFile = File(...)):
+def ocr_pdf_searchable(pdf: UploadFile = File(...), lang: str = Form("en")):
     """Taranmış PDF'e görünmez OCR metin katmanı ekler → aranabilir/seçilebilir PDF.
 
     Metin katmanı zaten olan sayfalar olduğu gibi kopyalanır; yalnızca görüntü
@@ -539,13 +600,20 @@ def ocr_pdf_searchable(pdf: UploadFile = File(...)):
                 pix = page.get_pixmap(matrix=fitz.Matrix(200 / 72, 200 / 72),
                                       colorspace=fitz.csRGB)
                 img = PILImage.frombytes("RGB", (pix.width, pix.height), pix.samples)
-            page_pdf = pytesseract.image_to_pdf_or_hocr(img, extension="pdf",
-                                                        lang="eng+tur",
-                                                        config="--dpi 200")  # sayfa boyutu korunur
-            with FITZ_LOCK:
-                one = fitz.open("pdf", page_pdf)
-                result.insert_pdf(one)
-                one.close()
+            if lang in _CID_FONTS:
+                data = pytesseract.image_to_data(img, lang=tess_lang(lang), config="--dpi 200",
+                                                 output_type=pytesseract.Output.DICT)
+                with FITZ_LOCK:
+                    result.insert_pdf(doc, from_page=i, to_page=i)
+                    _add_cjk_text_layer(result[-1], data, 72 / 200, lang)
+            else:
+                page_pdf = pytesseract.image_to_pdf_or_hocr(img, extension="pdf",
+                                                            lang=tess_lang(lang),
+                                                            config="--dpi 200")  # sayfa boyutu korunur
+                with FITZ_LOCK:
+                    one = fitz.open("pdf", page_pdf)
+                    result.insert_pdf(one)
+                    one.close()
             ocr_count += 1
     except Exception as e:
         log.warning(f"OCR-PDF hatası: {e}")
@@ -561,7 +629,7 @@ def ocr_pdf_searchable(pdf: UploadFile = File(...)):
 
 @app.post("/tools/html-to-pdf")
 @_pdf_job
-def html_file_to_pdf(file: UploadFile = File(...)):
+def html_file_to_pdf(file: UploadFile = File(...), lang: str = Form("en")):
     """Bir HTML dosyasını PDF'e dönüştürür (Story — temel HTML/inline CSS)."""
     name = (file.filename or "").lower()
     if not (name.endswith(".html") or name.endswith(".htm")):
@@ -569,10 +637,7 @@ def html_file_to_pdf(file: UploadFile = File(...)):
     content = file.file.read()
     if len(content) > 10 * 1024 * 1024:
         raise HTTPException(413, "Dosya 10 MB sınırını aşıyor.")
-    try:
-        text = content.decode("utf-8")
-    except UnicodeDecodeError:
-        text = content.decode("latin-1", errors="replace")
+    text = _decode_text(content, lang)
     if not text.strip():
         raise HTTPException(400, "Dosya boş veya okunamadı.")
     # script blokları render edilmez; Story'ye temiz içerik ver
@@ -1344,12 +1409,18 @@ def redact_pdf(
         # Tesseract'ın görünmez metni görüntüdeki kelimeden bir harf kadar kısadır;
         # genişletilmezse son harf açıkta kalır.
         ocr_layer = any("GlyphLess" in f[3] for f in pg.get_fonts())
+        # Çince/Japonca/Korece katmanda harf yerleri yaklaşıktır; iki yandan pay bırakılır
+        cjk_layer = not ocr_layer and any(t["type"] == 3 for t in pg.get_texttrace())
         for term in term_list:
             quads = pg.search_for(term, quads=True)
             for q in quads:
                 if ocr_layer:
                     r = q.rect
                     q = r + (0, 0, r.width / max(len(term) - 1, 1), 0)
+                elif cjk_layer:
+                    r = q.rect
+                    pad = 0.35 * r.width / len(term)
+                    q = r + (-pad, 0, pad, 0)
                 pg.add_redact_annot(q, fill=(0, 0, 0))
                 total_hits += 1
         if total_hits:

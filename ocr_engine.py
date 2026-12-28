@@ -13,6 +13,7 @@ import re
 import hashlib
 import logging
 import threading
+import unicodedata
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Dict, Callable, Optional
@@ -26,7 +27,7 @@ log = logging.getLogger("pdf-tools")
 FITZ_LOCK = threading.RLock()
 
 # ── OCR Sonuç Önbelleği ───────────────────────────────────────────────────────
-# Anahtar: (pdf_sha256, page_idx) → List[str] (sayfanın çıkarılmış satırları)
+# Anahtar: (pdf_sha256, page_idx, dil) → List[str] (sayfanın çıkarılmış satırları)
 # Aynı PDF farklı kodlarla tekrar arandığında OCR tamamen atlanır.
 _CACHE_MAX_PAGES = 500   # ~500 sayfa metni bellekte tutulur (birkaç MB)
 _page_cache: "OrderedDict[tuple, List[str]]" = OrderedDict()
@@ -84,6 +85,22 @@ except Exception as e:
     _TESSERACT_OK = False
     log.warning(f"Tesseract bulunamadı: {e}")
 
+# Sayfa dili (sitedeki dil kodu) → Tesseract dil paketleri. Paketler Dockerfile'da kurulur.
+DEFAULT_TESS_LANG = "eng+tur"
+TESS_LANGS = {
+    "de": "deu+eng", "fr": "fra+eng", "es": "spa+eng", "pt": "por+eng",
+    "it": "ita+eng", "id": "ind+eng", "ja": "jpn+eng", "ko": "kor+eng",
+    "zh": "chi_sim+eng", "zh-tw": "chi_tra+eng",
+}
+# RapidOCR'ın modeli Çince (basitleştirilmiş) ve Latin harflidir; kana, hangul ve bazı
+# geleneksel karakterleri okuyamaz. Bu dillerde aramada doğrudan Tesseract kullanılır.
+_TESS_FIRST = {"ja", "ko", "zh-tw"}
+
+
+def tess_lang(lang: str) -> str:
+    return TESS_LANGS.get(lang, DEFAULT_TESS_LANG)
+
+
 # En az bir OCR motoru var mı?
 _OCR_OK = _RAPID_OK or _TESSERACT_OK
 
@@ -102,6 +119,12 @@ _MAX_WORKERS = 1 if _RAPID_OK else 3
 #   O,Q → 0 | I,L → 1 | Z → 2 | S → 5 | B → 8 | G → 6
 _OCR_FOLD = str.maketrans("OQILZSBG", "00112586")
 
+# Çince/Japonca yazılar ve hangul: OCR bu karakterlerin arasına gelişigüzel boşluk koyar
+_CJK = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7a3"
+_CJK_GAP = re.compile(rf"(?<=[{_CJK}])\s+(?=[{_CJK}A-Za-z0-9])|(?<=[A-Za-z0-9])\s+(?=[{_CJK}])")
+_LATIN_ACCENTED = re.compile("[\u00c0-\u024f]")
+
+
 def _normalize(text: str, fold: bool = True) -> str:
     """
     Türkçe karakter + noktalama toleransı + (opsiyonel) OCR karışıklık katlaması.
@@ -109,7 +132,12 @@ def _normalize(text: str, fold: bool = True) -> str:
     Örnek: "0.450.906.508.HWS" → "0450906508HW5" (S→5 katlaması simetrik)
     """
     tr_map = str.maketrans("ıİğĞüÜşŞöÖçÇ", "iIgGuUssoOcC")
+    # Tam genişlikte yazılmış harf ve rakamlar (ＩＮＶ－１２３) normal biçimine döner
+    text = unicodedata.normalize("NFKC", text)
     text = text.translate(tr_map)
+    # OCR aksanları (à, é, ñ) sık kaçırır; Latin harflerinde yok sayılır
+    text = _LATIN_ACCENTED.sub(lambda m: unicodedata.normalize("NFD", m.group())[0], text)
+    text = _CJK_GAP.sub("", text)
     text = re.sub(
         r"(?<=[A-Za-z0-9])[\s.\-/\\,_:()\[\]{}|#@!?'\"]+(?=[A-Za-z0-9])",
         "",
@@ -161,7 +189,7 @@ def _ocr_rapid_items(img_rgb: np.ndarray) -> List[dict]:
         return []
 
 
-def _ocr_tess(img_rgb: np.ndarray) -> str:
+def _ocr_tess(img_rgb: np.ndarray, lang: str = "eng") -> str:
     """Tesseract yedeği — RGB'yi griye çevirip kontrast/keskinleştirme uygular."""
     if not _TESSERACT_OK:
         return ""
@@ -170,7 +198,7 @@ def _ocr_tess(img_rgb: np.ndarray) -> str:
         img = ImageEnhance.Contrast(img).enhance(2.2)
         img = img.filter(ImageFilter.SHARPEN)
         return pytesseract.image_to_string(
-            img, lang="eng", config="--oem 1 --psm 3", timeout=_OCR_PAGE_TIMEOUT,
+            img, lang=lang, config="--oem 1 --psm 3", timeout=_OCR_PAGE_TIMEOUT,
         )
     except RuntimeError:
         log.warning("Sayfa OCR timeout — atlandı.")
@@ -180,13 +208,13 @@ def _ocr_tess(img_rgb: np.ndarray) -> str:
         return ""
 
 
-def _ocr_page_items(img_rgb: np.ndarray) -> List[dict]:
+def _ocr_page_items(img_rgb: np.ndarray, lang: str = "en") -> List[dict]:
     """Birincil RapidOCR (konumlu), başarısız/yoksa Tesseract yedeği (konumsuz)."""
-    if _RAPID_OK:
+    if _RAPID_OK and not (_TESSERACT_OK and lang in _TESS_FIRST):
         items = _ocr_rapid_items(img_rgb)
         if items:
             return items
-    txt = _ocr_tess(img_rgb)
+    txt = _ocr_tess(img_rgb, TESS_LANGS.get(lang, "eng"))
     return [{"text": ln, "cx": None, "cy": None, "box": None}
             for ln in txt.splitlines() if ln.strip()]
 
@@ -287,6 +315,7 @@ def _process_page(
     norm_terms: Dict[str, str],
     aranan_kodlar: List[str],
     stop_event: threading.Event,
+    lang: str = "en",
 ) -> tuple:
     """
     Tek sayfayı işler. ThreadPoolExecutor worker'ı olarak çalışır.
@@ -304,7 +333,7 @@ def _process_page(
         return page_idx + 1, [], []
 
     page_num = page_idx + 1
-    cache_key = (pdf_hash, page_idx)
+    cache_key = (pdf_hash, page_idx, lang)
 
     # a) Önbellek kontrolü — aynı PDF daha önce tarandıysa anında dön
     cached = _cache_get(cache_key)
@@ -328,7 +357,7 @@ def _process_page(
             doc.close()
         if image is not None:
             try:
-                items = _ocr_page_items(image)
+                items = _ocr_page_items(image, lang)
             except Exception as ex:
                 log.debug(f"Sayfa {page_num} OCR hatası: {ex}")
         _cache_put(cache_key, items)
@@ -360,6 +389,7 @@ def pdf_ara(
     aranan_kodlar: List[str],
     progress_cb: Optional[Callable[[int, int], None]] = None,
     found_cb: Optional[Callable[[str, str, int], None]] = None,
+    lang: str = "en",
 ) -> Dict:
     """
     PDF içinde paralel OCR ile kod/metin arar.
@@ -371,6 +401,7 @@ def pdf_ara(
         {"toplam_sayfa": int, "ocr_aktif": bool,
          "sonuclar": {"KOD": [{"sayfa": N, "bulunan": str}]}}
     """
+    lang = lang if lang in TESS_LANGS else "en"
     with FITZ_LOCK:
         doc = fitz.open(stream=pdf_bytes, filetype="pdf")
         toplam = len(doc)
@@ -387,13 +418,13 @@ def pdf_ara(
     # (Önbellek sayesinde aynı PDF'te tekrar arama yine hızlıdır.)
     stop_event = threading.Event()  # asla set edilmez; imza uyumu için
 
-    _motor = "RapidOCR" if _RAPID_OK else ("Tesseract" if _TESSERACT_OK else "yok")
+    _motor = "RapidOCR" if _RAPID_OK and lang not in _TESS_FIRST else ("Tesseract" if _TESSERACT_OK else "yok")
     log.info(f"Tarama başladı | {toplam} sayfa | motor={_motor} | paralel={_MAX_WORKERS}")
 
     with ThreadPoolExecutor(max_workers=_MAX_WORKERS) as executor:
         futures = {
             executor.submit(
-                _process_page, pdf_bytes, pdf_hash, idx, norm_terms, aranan_kodlar, stop_event
+                _process_page, pdf_bytes, pdf_hash, idx, norm_terms, aranan_kodlar, stop_event, lang
             ): idx
             for idx in range(toplam)
         }
