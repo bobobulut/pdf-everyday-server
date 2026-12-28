@@ -382,10 +382,10 @@ def organize_pdf(
     return _pdf_response(result, "organized.pdf")
 
 
-def _is_ocr_layer(doc: fitz.Document) -> bool:
-    """Metnin neredeyse tamamı, OCR'ın taramanın altına yazdığı görünmez katman mı?"""
+def _is_ocr_layer(pages) -> bool:
+    """Sayfalardaki metnin neredeyse tamamı, OCR'ın taramanın altına yazdığı görünmez katman mı?"""
     hidden = visible = 0
-    for page in doc:
+    for page in pages:
         for span in page.get_texttrace():
             if span["type"] == 3:
                 hidden += len(span["chars"])
@@ -459,15 +459,46 @@ def _ocr_to_docx(doc: fitz.Document) -> bytes:
     return out.getvalue()
 
 
-def _pdf2docx(content: bytes) -> bytes:
+def _add_ocr_page(word, page: fitz.Page) -> None:
+    """pdf2docx'in oluşturduğu belgeye, OCR'lı bir taramanın metnini ayrı sayfa olarak ekler."""
+    from docx.enum.section import WD_SECTION
+    from docx.oxml.ns import qn
+    from docx.shared import Pt
+    started = len(word.element.body) > 1  # boş belgede yalnızca bölüm ayarı vardır
+    section = word.add_section(WD_SECTION.NEW_PAGE) if started else word.sections[0]
+    for cols in section._sectPr.findall(qn("w:cols")):
+        # Önceki sayfanın sütun düzeni sürmesin; öğenin kendisi pdf2docx'e gerekir
+        for col in list(cols):
+            cols.remove(col)
+        cols.attrib.clear()
+    section.page_width, section.page_height = Pt(page.rect.width), Pt(page.rect.height)
+    section.left_margin = section.right_margin = section.top_margin = section.bottom_margin = Pt(56)
+    for text, heading in _ocr_paragraphs(page):
+        word.add_heading(text, level=2) if heading else word.add_paragraph(text)
+
+
+def _pdf2docx(content: bytes, doc: fitz.Document) -> bytes:
+    from docx import Document
     from pdf2docx import Converter
+    ocr_pages = {page.number for page in doc if _is_ocr_layer([page])}
     with tempfile.TemporaryDirectory() as d:
         src, out = os.path.join(d, "in.pdf"), os.path.join(d, "out.docx")
         with open(src, "wb") as f:
             f.write(content)
         cv = Converter(src)
         try:
-            cv.convert(out, start=0, end=None)
+            if ocr_pages:
+                # pdf2docx görünmez metni atar; bu sayfaların metnini kendimiz ekleriz
+                cv.parse(pages=[i for i in range(len(doc)) if i not in ocr_pages], **cv.default_settings)
+                word = Document()
+                for i, converted in enumerate(cv._pages):
+                    if i in ocr_pages:
+                        _add_ocr_page(word, doc[i])
+                    elif converted.finalized:
+                        converted.make_docx(word)
+                word.save(out)
+            else:
+                cv.convert(out, start=0, end=None)
         finally:
             cv.close()
         with open(out, "rb") as f:
@@ -480,7 +511,7 @@ def pdf_to_word(pdf: UploadFile = File(...)):
     """PDF dosyasını Word (.docx) belgesine dönüştürür."""
     content = pdf.file.read()
     doc = _validate_pdf(content)
-    docx_data = _ocr_to_docx(doc) if _is_ocr_layer(doc) else _pdf2docx(content)
+    docx_data = _ocr_to_docx(doc) if _is_ocr_layer(doc) else _pdf2docx(content, doc)
     doc.close()
     stem = Path(pdf.filename).stem if pdf.filename else "document"
     log.info("PDF→Word")
