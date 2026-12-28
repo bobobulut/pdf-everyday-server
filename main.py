@@ -914,31 +914,75 @@ def pdf_to_pptx(pdf: UploadFile = File(...)):
 
 
 class _HTMLTextExtractor(HTMLParser):
-    """E-posta HTML gövdelerini düz metne çeviren minimal parser (script/style atlanır)."""
+    """E-posta HTML gövdelerini düz metne çeviren minimal parser (script/style atlanır).
 
-    _BLOCK_TAGS = {"br", "p", "div", "tr", "li", "h1", "h2", "h3", "h4"}
+    Tablo satırındaki hücreler " | " ile ayrılır; yoksa adet ve fiyat tek sayı gibi okunur.
+    """
+
+    _BLOCK_TAGS = {"br", "p", "div", "li", "h1", "h2", "h3", "h4"}
 
     def __init__(self):
         super().__init__()
-        self._parts: List[str] = []
+        self._buffers: List[List[str]] = [[]]  # en içteki açık hücrenin metni sondadır
+        self._tables: List[dict] = []
         self._skip = False
+        self._pre = False
+
+    def _close_cell(self):
+        table = self._tables[-1]
+        if table["open"]:
+            table["open"] = False
+            lines = [ln.strip() for ln in "".join(self._buffers.pop()).splitlines()]
+            table["row"].append([ln for ln in lines if ln])
+
+    def _close_row(self):
+        self._close_cell()
+        table = self._tables[-1]
+        cells, table["row"] = [c for c in table["row"] if c], []
+        # Uzun metinli hücreler sayfa düzeni içindir; alt alta bırakılır
+        short = all(len(c) <= 3 and sum(map(len, c)) <= 120 for c in cells)
+        text = " | ".join(" ".join(c) for c in cells) if short and len(cells) > 1 else "\n".join(map("\n".join, cells))
+        self._buffers[-1].append(f"\n{text}\n")
 
     def handle_starttag(self, tag, attrs):
         if tag in ("script", "style"):
             self._skip = True
-        elif tag in self._BLOCK_TAGS:
-            self._parts.append("\n")
+        elif tag == "table":
+            self._tables.append({"row": [], "open": False})
+        elif tag == "tr" and self._tables:
+            self._close_row()
+        elif tag in ("td", "th") and self._tables:
+            self._close_cell()
+            self._tables[-1]["open"] = True
+            self._buffers.append([])
+        elif tag in self._BLOCK_TAGS or tag == "pre":
+            self._buffers[-1].append("\n")
+        if tag == "pre":
+            self._pre = True
 
     def handle_endtag(self, tag):
         if tag in ("script", "style"):
             self._skip = False
+        elif tag == "pre":
+            self._pre = False
+        elif tag in ("td", "th") and self._tables:
+            self._close_cell()
+        elif tag == "tr" and self._tables:
+            self._close_row()
+        elif tag == "table" and self._tables:
+            self._close_row()
+            self._tables.pop()
 
     def handle_data(self, data):
         if not self._skip:
-            self._parts.append(data)
+            # Kaynak koddaki satır sonları metnin parçası değildir (<pre> dışında)
+            self._buffers[-1].append(data if self._pre else re.sub(r"[ \t\r\n]+", " ", data))
 
     def get_text(self) -> str:
-        return html.unescape("".join(self._parts))
+        while self._tables:
+            self._close_row()
+            self._tables.pop()
+        return html.unescape("".join(self._buffers[0]))
 
 
 def _html_body_to_text(html_content: str) -> str:
@@ -974,6 +1018,7 @@ def _parse_eml(content: bytes) -> dict:
         "subject": str(msg.get("Subject", "") or ""),
         "from": str(msg.get("From", "") or ""),
         "to": str(msg.get("To", "") or ""),
+        "cc": str(msg.get("Cc", "") or ""),
         "date": str(msg.get("Date", "") or ""),
         "body": body,
         "attachments": attachments,
@@ -991,6 +1036,14 @@ def _safe_attr(obj, name: str) -> str:
         return str(val)
     except Exception:
         return ""
+
+
+def _msg_date(msg) -> str:
+    """Tarihi "14 March 2026, 08:12 UTC" biçiminde yazar."""
+    date = getattr(msg, "date", None)
+    if not hasattr(date, "strftime"):
+        return _safe_attr(msg, "date")
+    return f"{date.day} {date.strftime('%B %Y, %H:%M %Z')}".strip()
 
 
 def _parse_msg(content: bytes) -> dict:
@@ -1028,7 +1081,8 @@ def _parse_msg(content: bytes) -> dict:
                 "subject": _safe_attr(msg, "subject"),
                 "from": _safe_attr(msg, "sender"),
                 "to": _safe_attr(msg, "to"),
-                "date": _safe_attr(msg, "date"),
+                "cc": _safe_attr(msg, "cc"),
+                "date": _msg_date(msg),
                 "body": body,
                 "attachments": attachments,
             }
@@ -1043,7 +1097,7 @@ def _email_data_to_html(data: dict) -> str:
     """Ayrıştırılmış e-posta verisini Story için güvenli HTML gövdesine çevirir."""
     esc = html.escape
     parts = [f"<h1>{esc(data['subject'] or '(No subject)')}</h1>"]
-    for label, value in (("From", data["from"]), ("To", data["to"]), ("Date", data["date"])):
+    for label, value in (("From", data["from"]), ("To", data["to"]), ("Cc", data["cc"]), ("Date", data["date"])):
         if value:
             parts.append(f"<div class='hdr'><b>{label}:</b> {esc(str(value))}</div>")
     if data["attachments"]:

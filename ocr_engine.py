@@ -296,18 +296,35 @@ def _detect(gray: np.ndarray) -> np.ndarray:
     return boxes * np.float32(gray.shape[1] / small.shape[1])
 
 
-def _find_lines(gray: np.ndarray) -> tuple:
-    """Metin satırlarını bulur: (dik duran görüntü, kutular, sayfa yan mıydı)."""
+def _find_lines(gray: np.ndarray) -> List[tuple]:
+    """Metin satırlarını bulur: [(görüntü, kutular, sayfa kaç çeyrek döndürüldü)].
+
+    Satırları iki yönde olan sayfa (kenarına yan yazı yazılmış çizim) iki kez döner.
+    """
     boxes = _detect(gray)
     sides = np.ptp(boxes, axis=1)
     tall, wide = sides[:, 1] > 1.5 * sides[:, 0], sides[:, 0] > 1.5 * sides[:, 1]
-    sideways = bool(np.count_nonzero(tall) > np.count_nonzero(wide))
-    if sideways:
+    turn = int(np.count_nonzero(tall) > np.count_nonzero(wide))
+    if turn:
         # Yan taranmış sayfa: çevrilince satırlar daha eksiksiz bulunur. Ters durursa
         # satır okunurken düzeltilir.
         gray = np.ascontiguousarray(np.rot90(gray))
         boxes = _detect(gray)
-    return gray, _merge_fragments(boxes), sideways
+        sides = np.ptp(boxes, axis=1)
+    # Tek harf ve rakamlar da dardır; en az üç dört karakterlik yan yazılar ayrılır
+    across = sides[:, 1] > 2.5 * sides[:, 0]
+    views = [(gray, _merge_fragments(boxes[~across]), turn)]
+    if across.any():
+        width = gray.shape[1]
+        turned = np.ascontiguousarray(np.rot90(gray))
+        # Yan yazıların çevrilmiş görüntüdeki yeri: (x, y) → (y, genişlik - x)
+        places = [(b[:, 1].min(), width - b[:, 0].max(), b[:, 1].max(), width - b[:, 0].min()) for b in boxes[across]]
+        found = [b for b in _detect(turned)
+                 if np.ptp(b[:, 0]) > np.ptp(b[:, 1])
+                 and any(_boxes_overlap((*b.min(axis=0), *b.max(axis=0)), p) for p in places)]
+        if found:
+            views.append((turned, _merge_fragments(np.array(found)), turn + 1))
+    return views
 
 
 def _read_lines(gray: np.ndarray, boxes: List[np.ndarray]) -> tuple:
@@ -407,10 +424,11 @@ def _edit_distance(a: str, b: str) -> int:
 def _reread(gray: np.ndarray, items: List[dict]) -> None:
     """Okunması zor satırları birkaç farklı işlemle yeniden okur, sonuçları "alts"a yazar."""
     gray = _straighten(gray)
-    if items[0]["sideways"]:
-        gray = np.rot90(gray)
-    if items[0]["flipped"]:
-        gray = np.rot90(gray, 2)
+    for turn in {it["turn"] for it in items}:
+        _reread_view(np.rot90(gray, turn), [it for it in items if it["turn"] == turn])
+
+
+def _reread_view(gray: np.ndarray, items: List[dict]) -> None:
     h, w = gray.shape
     for it in items:
         x0, y0, x1, y1 = it["box"]
@@ -431,24 +449,28 @@ def _reread(gray: np.ndarray, items: List[dict]) -> None:
         it["alts"] = [text for text in map(_read_crop, map(np.ascontiguousarray, variants)) if text]
 
 
+def _read_items(gray: np.ndarray, boxes: List[np.ndarray], turn: int) -> List[dict]:
+    texts, flipped = _read_lines(gray, boxes)
+    if flipped:
+        # Satırların sırası da doğru olsun: sayfa ve kutular düz duruma çevrilir
+        turn += 2
+        gray = np.ascontiguousarray(np.rot90(gray, 2))
+        corner = np.float32([gray.shape[1], gray.shape[0]])
+        boxes = [corner - np.roll(b, 2, axis=0) for b in boxes]
+    items = []
+    for box, (text, score) in zip(boxes, texts):
+        if text and float(score) >= 0.5:
+            x0, y0, x1, y1 = (float(v) for v in (*box[0], *box[2]))
+            items.append({"text": text, "cx": (x0 + x1) / 2, "cy": (y0 + y1) / 2,
+                          "box": (x0, y0, x1, y1), "turn": turn})
+    _read_framed(gray, items)
+    return items
+
+
 def _ocr_rapid_items(gray: np.ndarray) -> List[dict]:
-    """RapidOCR ile okur. Her satır için metin + kutu (düzeltilmiş görüntüde) döndürür."""
+    """RapidOCR ile okur. Her satır için metin, kutu ve kutunun ait olduğu dönüş (turn) döner."""
     try:
-        gray, boxes, sideways = _find_lines(_straighten(gray))
-        items = []
-        texts, flipped = _read_lines(gray, boxes)
-        if flipped:
-            # Satırların sırası da doğru olsun: sayfa ve kutular düz duruma çevrilir
-            gray = np.ascontiguousarray(np.rot90(gray, 2))
-            corner = np.float32([gray.shape[1], gray.shape[0]])
-            boxes = [corner - np.roll(b, 2, axis=0) for b in boxes]
-        for box, (text, score) in zip(boxes, texts):
-            if text and float(score) >= 0.5:
-                x0, y0, x1, y1 = (float(v) for v in (*box[0], *box[2]))
-                items.append({"text": text, "cx": (x0 + x1) / 2, "cy": (y0 + y1) / 2,
-                              "box": (x0, y0, x1, y1), "sideways": sideways, "flipped": flipped})
-        _read_framed(gray, items)
-        return items
+        return [it for view in _find_lines(_straighten(gray)) for it in _read_items(*view)]
     except Exception as e:
         log.warning(f"RapidOCR hatası: {e}")
         return []
@@ -582,6 +604,7 @@ def _find_all_matches(aranan_norm: str, items: List[dict]) -> List[dict]:
             found.append({
                 "rep": rep_tokens[i] if i < len(rep_tokens) else line.strip()[:80],
                 "cx": it.get("cx"), "cy": it.get("cy"), "box": it.get("box"), "line": id(it),
+                "turn": it.get("turn"),
             })
     return found
 
@@ -592,7 +615,7 @@ def _next_item(item: dict, items: List[dict], below: bool) -> Optional[dict]:
     size = ay1 - ay0
     best, best_gap = None, 0.0
     for it in items:
-        if it is item or not it.get("box"):
+        if it is item or not it.get("box") or it.get("turn") != item.get("turn"):
             continue
         x0, y0, x1, y1 = it["box"]
         down = (y0 + y1 - ay0 - ay1) / 2
@@ -620,9 +643,10 @@ def _find_split_matches(kod: str, items: List[dict]) -> List[dict]:
 
     def add(a, b, rep):
         box = (min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))
-        found.append({"rep": rep[:80], "cx": (box[0] + box[2]) / 2, "cy": (box[1] + box[3]) / 2, "box": box})
+        found.append({"rep": rep[:80], "cx": (box[0] + box[2]) / 2, "cy": (box[1] + box[3]) / 2, "box": box, "turn": turn})
 
     for it in items:
+        turn = it.get("turn")
         words = it.get("text", "").split()
         if not it.get("box") or not words:
             continue
@@ -681,7 +705,7 @@ def _reread_near_misses(pdf_bytes: bytes, page_idx: int, items: List[dict], term
             continue
         limit = 1 if len(term) < 7 else 2
         for it, text in zip(items, texts):
-            if "sideways" in it and "alts" not in it and it not in near and _edit_distance(text, term) <= limit:
+            if "turn" in it and "alts" not in it and it not in near and _edit_distance(text, term) <= limit:
                 near.append(it)
     if not near:
         return
@@ -770,7 +794,7 @@ def _process_page(
             # atla → çift/iç içe kutu sayımı önlenir; farklı yerdeki gerçek tekrarlar korunur.
             # Aynı satırda iki kez yazılmış kod iki geçiştir.
             if box is not None and any(_boxes_overlap(box, k.get("box")) for k in kept
-                                       if "line" not in o or k.get("line") != o["line"]):
+                                       if k["turn"] == o["turn"] and ("line" not in o or k.get("line") != o["line"])):
                 continue
             kept.append(o)
             matches.append((kod, o["rep"]))
