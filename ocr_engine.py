@@ -286,13 +286,83 @@ def _find_lines(gray: np.ndarray) -> tuple:
     return gray, _merge_fragments(boxes), sideways
 
 
-def _read_lines(gray: np.ndarray, boxes: List[np.ndarray]) -> List[tuple]:
-    """Kutulardaki satırları okur: [(metin, güven)]."""
+def _read_lines(gray: np.ndarray, boxes: List[np.ndarray]) -> tuple:
+    """Kutulardaki satırları okur: ([(metin, güven)], sayfa ters mi)."""
     if not boxes:
-        return []
+        return [], False
     crops = _rapid_engine.get_crop_img_list(cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR), boxes)
-    crops, _, _ = _rapid_engine.text_cls(crops)
-    return _rapid_engine.text_rec(crops)[0]
+    _, angles, _ = _rapid_engine.text_cls(list(crops))
+    flipped = sum(label == "180" for label, _ in angles) > len(angles) / 2
+
+    def turn(img):
+        return np.ascontiguousarray(np.rot90(img, 2))
+
+    # Kısa satırların yönü tek başına yanlış anlaşılabilir, sayfanın yönü esas alınır.
+    # Sayfaya uymadığı kesin görünen satırlar öbür yönde de okunur.
+    odd = [i for i, (label, score) in enumerate(angles) if (label == "180") != flipped and float(score) > 0.9]
+    images = [turn(c) for c in crops] if flipped else crops
+    texts = _rapid_engine.text_rec(images + [turn(images[i]) for i in odd])[0]
+    for i, other in zip(odd, texts[len(crops):]):
+        if float(other[1]) > float(texts[i][1]) + 0.1:
+            texts[i] = other
+    return texts[:len(crops)], flipped
+
+
+def _read_crop(crop: np.ndarray) -> Optional[str]:
+    """Düz duran tek satırlık görüntüyü okur."""
+    text, score = _rapid_engine.text_rec([cv2.cvtColor(crop, cv2.COLOR_GRAY2BGR)])[0][0]
+    return text if text and float(score) >= 0.5 else None
+
+
+def _find_frames(gray: np.ndarray) -> List[tuple]:
+    """İçinde bir karakter duran küçük çerçeveler: [(x0, y0, x1, y1, çerçeve maskesi)].
+
+    Konteyner numarasının son rakamı çoğu belgede böyle basılır; metin bulucu onu atlar.
+    """
+    ink = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 31, 12)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    side = max(gray.shape)
+    w, h, area = stats[:, 2], stats[:, 3], stats[:, 4]
+    fits = (h > side / 120) & (h < side / 25) & (w > 0.6 * h) & (w < 1.6 * h) & (area < 0.5 * w * h)
+    frames = []
+    for i in np.flatnonzero(fits):
+        x, y, w, h = (int(v) for v in stats[i, :4])
+        mask = labels[y:y + h, x:x + w] == i
+        t = h // 6 + 1
+        edges = (mask[:t].any(0), mask[-t:].any(0), mask[:, :t].any(1), mask[:, -t:].any(1))
+        inner = (slice(h // 5, h - h // 5), slice(w // 5, w - w // 5))
+        # Dört kenarı da düz, içi kendisine değmeyen bir karakterle dolu
+        if min(e.mean() for e in edges) > 0.9 and not mask[inner].any() and ink[y:y + h, x:x + w][inner].any():
+            frames.append((x, y, x + w, y + h, mask))
+    return frames
+
+
+def _read_framed(gray: np.ndarray, items: List[dict]) -> None:
+    """Satırın hemen ardındaki çerçeveli karakteri satırla birlikte okur, sonucu "framed"e yazar."""
+    frames = _find_frames(gray) if items else []
+    for fx0, fy0, fx1, fy1, mask in frames:
+        for it in items:
+            x0, y0, x1, y1 = it["box"]
+            size = y1 - y0
+            gap = fx0 - x1
+            if abs((fy0 + fy1) / 2 - it["cy"]) > 0.4 * size or not -1.2 * size < gap < 1.2 * size:
+                continue
+            top, bottom = int(max(min(y0, fy0), 0)), int(max(y1, fy1))
+            clean = gray[top:bottom, :fx1].copy()
+            frame = np.zeros(clean.shape, np.uint8)
+            frame[fy0 - top:fy1 - top, fx0:fx1] = mask
+            paper = np.uint8(np.median(clean[:, int(max(x0, 0)):]))
+            clean[cv2.dilate(frame, np.ones((5, 5), np.uint8)) > 0] = paper
+            line, char = clean[:, int(max(x0, 0)):int(min(x1, fx0))], clean[:, fx0:fx1]
+            # Karakter satıra yakın durursa daha güvenli okunur; aradaki boşlukla da denenir
+            ink = np.flatnonzero((char < paper - 0.3 * (paper - float(char.min()))).any(axis=0))
+            tight = np.hstack([line, char[:, max(ink[0] - 3, 0):ink[-1] + 4],
+                               np.full((len(clean), 8), paper, np.uint8)]) if len(ink) else None
+            for crop in (clean[:, int(max(x0, 0)):], tight):
+                text = _read_crop(np.ascontiguousarray(crop)) if crop is not None else None
+                if text:
+                    it.setdefault("framed", []).append(text)
+            break
 
 
 def _straighten(gray: np.ndarray) -> np.ndarray:
@@ -315,6 +385,8 @@ def _reread(gray: np.ndarray, items: List[dict]) -> None:
     gray = _straighten(gray)
     if items[0]["sideways"]:
         gray = np.rot90(gray)
+    if items[0]["flipped"]:
+        gray = np.rot90(gray, 2)
     h, w = gray.shape
     for it in items:
         x0, y0, x1, y1 = it["box"]
@@ -332,12 +404,7 @@ def _reread(gray: np.ndarray, items: List[dict]) -> None:
             cv2.medianBlur(contrast, max(k, 3)),            # benekleri siler
             cv2.erode(contrast, np.ones((k, k), np.uint8)),  # silik çizgileri kalınlaştırır
         ]
-        alts = []
-        for v in variants:
-            ch, cw = v.shape
-            quad = np.array([[0, 0], [cw - 1, 0], [cw - 1, ch - 1], [0, ch - 1]], np.float32)
-            alts += _read_lines(v, [quad])
-        it["alts"] = [text for text, score in alts if text and float(score) >= 0.5]
+        it["alts"] = [text for text in map(_read_crop, map(np.ascontiguousarray, variants)) if text]
 
 
 def _ocr_rapid_items(gray: np.ndarray) -> List[dict]:
@@ -345,11 +412,18 @@ def _ocr_rapid_items(gray: np.ndarray) -> List[dict]:
     try:
         gray, boxes, sideways = _find_lines(_straighten(gray))
         items = []
-        for box, (text, score) in zip(boxes, _read_lines(gray, boxes)):
+        texts, flipped = _read_lines(gray, boxes)
+        if flipped:
+            # Satırların sırası da doğru olsun: sayfa ve kutular düz duruma çevrilir
+            gray = np.ascontiguousarray(np.rot90(gray, 2))
+            corner = np.float32([gray.shape[1], gray.shape[0]])
+            boxes = [corner - np.roll(b, 2, axis=0) for b in boxes]
+        for box, (text, score) in zip(boxes, texts):
             if text and float(score) >= 0.5:
                 x0, y0, x1, y1 = (float(v) for v in (*box[0], *box[2]))
                 items.append({"text": text, "cx": (x0 + x1) / 2, "cy": (y0 + y1) / 2,
-                              "box": (x0, y0, x1, y1), "sideways": sideways})
+                              "box": (x0, y0, x1, y1), "sideways": sideways, "flipped": flipped})
+        _read_framed(gray, items)
         return items
     except Exception as e:
         log.warning(f"RapidOCR hatası: {e}")
@@ -472,7 +546,8 @@ def _find_all_matches(aranan_norm: str, items: List[dict]) -> List[dict]:
         cnt = _normalize(line).count(aranan_norm) if aranan_norm else 0
         if cnt <= 0:
             # İkinci okumalardan biri kodu görmüşse onu kullan
-            line = next((a for a in it.get("alts", ()) if aranan_norm in _normalize(a)), "")
+            others = [*it.get("framed", ()), *it.get("alts", ())]
+            line = next((a for a in others if aranan_norm in _normalize(a)), "")
             cnt = 1 if line else 0
         if cnt <= 0:
             continue
@@ -484,6 +559,69 @@ def _find_all_matches(aranan_norm: str, items: List[dict]) -> List[dict]:
                 "rep": rep_tokens[i] if i < len(rep_tokens) else line.strip()[:80],
                 "cx": it.get("cx"), "cy": it.get("cy"), "box": it.get("box"),
             })
+    return found
+
+
+def _next_item(item: dict, items: List[dict], below: bool) -> Optional[dict]:
+    """Aynı satırda sağdaki ya da hemen alttaki en yakın öğe."""
+    ax0, ay0, ax1, ay1 = item["box"]
+    size = ay1 - ay0
+    best, best_gap = None, 0.0
+    for it in items:
+        if it is item or not it.get("box"):
+            continue
+        x0, y0, x1, y1 = it["box"]
+        down = (y0 + y1 - ay0 - ay1) / 2
+        if below:
+            gap, near = down, abs(x0 - ax0) < size and 0.4 * size < down < 1.6 * size
+        else:
+            gap = x0 - ax1
+            near = abs(down) < 0.4 * size and -0.3 * size < gap < 6 * size
+        if near and (best is None or gap < best_gap):
+            best, best_gap = it, gap
+    return best
+
+
+def _find_split_matches(kod: str, items: List[dict]) -> List[dict]:
+    """Parçaları ayrı sütunda ya da alt alta yazılmış kodları bulur (ABCU | 1234567).
+
+    Yalnızca harf-rakam sınırından ya da son rakamdan bölünmüş kodlara bakılır; ilgisiz iki hücre birleşip
+    yanlış sonuç vermesin diye harfler tek başına bir kelime, rakamlar da hemen komşusu olmalı.
+    """
+    parts = re.fullmatch(r"([A-Z]{2,})([0-9]{4,})", re.sub(r"[^A-Z0-9]", "", _normalize(kod, fold=False)))
+    if not parts:
+        return []
+    letters, digits = _normalize(parts[1]), parts[2]
+    found = []
+
+    def add(a, b, rep):
+        box = (min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))
+        found.append({"rep": rep[:80], "cx": (box[0] + box[2]) / 2, "cy": (box[1] + box[3]) / 2, "box": box})
+
+    for it in items:
+        words = it.get("text", "").split()
+        if not it.get("box") or not words:
+            continue
+        if _normalize(it["text"]).endswith(letters + digits[:-1]):
+            # Son rakam ayrı yazılmış: "ABCU 123456 [7]"
+            other = _next_item(it, items, below=False)
+            close = other and other["box"][0] - it["box"][2] < 1.5 * (it["box"][3] - it["box"][1])
+            if close and other["text"].strip(" []()|") == digits[-1]:
+                add(it["box"], other["box"], f"{it['text'].strip()} {digits[-1]}")
+            continue
+        if _normalize(words[-1]).strip(".:-") != letters:
+            continue
+        for below in (False, True):
+            other = _next_item(it, items, below)
+            if other is None:
+                continue
+            texts = [other["text"], *other.get("framed", ()), *other.get("alts", ())]
+            text = next((t for t in texts if _normalize(t).startswith(digits)
+                         and sum(c.isdigit() for c in t[:len(digits) + 2]) > len(digits) / 2), None)
+            if text is None:
+                continue
+            add(it["box"], other["box"], f"{words[-1]} {text.strip()}")
+            break
     return found
 
 
@@ -602,7 +740,7 @@ def _process_page(
         if not norm_kod:
             continue
         kept = []
-        for o in _find_all_matches(norm_kod, items):
+        for o in _find_all_matches(norm_kod, items) + _find_split_matches(kod, items):
             box = o.get("box")
             # Aynı sayfada bu koda ait önceki bir geçişle kutusu örtüşüyorsa (aynı yer)
             # atla → çift/iç içe kutu sayımı önlenir; farklı yerdeki gerçek tekrarlar korunur.
