@@ -753,10 +753,11 @@ def _find_all_matches(aranan_norm: str, items: List[dict], norm: Callable[[str],
         cnt = norm(line).count(aranan_norm) if aranan_norm else 0
         if cnt <= 0:
             # İkinci okumalardan biri kodu görmüşse onu kullan
-            others = [*it.get("framed", ()), *it.get("alts", ())]
-            line = next((a for a in others if aranan_norm in norm(a)), "")
-            if line and _outvoted(aranan_norm, [norm(a) for a in (it["text"], *it.get("alts", ()))]):
-                line = ""
+            line = next((a for a in it.get("framed", ()) if aranan_norm in norm(a)), "")
+            if not line:
+                line = next((a for a in it.get("alts", ()) if aranan_norm in norm(a)), "")
+                if line and _outvoted(aranan_norm, [norm(a) for a in (it["text"], *it["alts"])]):
+                    line = ""
             cnt = 1 if line else 0
         if cnt <= 0:
             continue
