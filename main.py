@@ -53,7 +53,7 @@ app.add_middleware(
     allow_origin_regex=os.environ.get("ALLOWED_ORIGIN_REGEX") or None,
     allow_methods=["POST", "GET"],
     allow_headers=["*"],
-    expose_headers=["X-Unsearched-Pages"],
+    expose_headers=["X-Unsearched-Pages", "X-Recovered-Pages"],
 )
 
 # ── Yardımcı Fonksiyonlar ─────────────────────────────────────────────────────
@@ -219,7 +219,7 @@ async def ara(
             _validate_pdf(icerik).close()
     await asyncio.to_thread(_kontrol)
 
-    kod_listesi = [k.strip() for k in kodlar.split() if k.strip()]
+    kod_listesi = [k for k in (k.strip(",;，、；") for k in kodlar.split()) if k]
     if not kod_listesi:
         raise HTTPException(400, "En az bir arama kodu giriniz.")
     if len(kod_listesi) > 20:
@@ -393,30 +393,94 @@ def _is_ocr_layer(doc: fitz.Document) -> bool:
     return hidden > visible * 20
 
 
+def _ocr_paragraphs(page: fitz.Page) -> list:
+    """OCR katmanındaki satırları paragraflara toplar: [(metin, başlık mı)].
+
+    OCR bir satırı birkaç parçaya bölebilir; aynı hizadaki parçalar birleştirilir.
+    """
+    rows = []  # [kutu, metin]
+    for block in page.get_text("dict")["blocks"]:
+        for line in block.get("lines", []):
+            text = "".join(span["text"] for span in line["spans"])
+            text = re.sub(r"[\x00-\x1f\ufffe\uffff]", " ", text).strip()
+            if not text:
+                continue
+            box = fitz.Rect(line["bbox"]) * page.rotation_matrix
+            if rows:
+                last = rows[-1][0]
+                overlap = min(last.y1, box.y1) - max(last.y0, box.y0)
+                if overlap > 0.5 * min(last.height, box.height) and box.x0 >= last.x1 - 2:
+                    rows[-1] = [last | box, rows[-1][1] + " " + text]
+                    continue
+            rows.append([box, text])
+    if not rows:
+        return []
+    height = sorted(box.height for box, _ in rows)[len(rows) // 2]
+    paragraphs = []
+    prev = None
+    for box, text in rows:
+        heading = box.height > 1.4 * height and len(text) < 120
+        # Bir satır, sağında sonraki satırın ilk kelimesine yer varken bitmişse paragraf bitmiştir
+        joined = (
+            prev is not None and not heading and not paragraphs[-1][1]
+            and -height < box.y0 - prev.y1 < 0.7 * height
+            and abs(box.x0 - prev.x0) < 3 * height
+            and prev.x1 + len(text.split()[0]) * 0.6 * height > box.x1 - 2 * height
+        )
+        if joined:
+            before = paragraphs[-1][0]
+            if len(before) > 1 and before[-1] == "-" and before[-2].isalpha() and text[0].islower():
+                before, sep = before[:-1], ""
+            else:
+                # Çince ve Japonca satır sonunda boşluk kullanmaz
+                sep = "" if before[-1] > "\u2e80" and not "\uac00" <= before[-1] <= "\ud7a3" else " "
+            paragraphs[-1] = (before + sep + text, False)
+        else:
+            paragraphs.append((text, heading))
+        prev = box
+    return paragraphs
+
+
+def _ocr_to_docx(doc: fitz.Document) -> bytes:
+    """OCR'lı taramayı düzenlenebilir paragraflara çevirir; sayfa düzeni korunmaz.
+
+    pdf2docx bu dosyalarda metnin çoğunu atar: OCR'ın ölçüleri satırdan satıra değişir.
+    """
+    from docx import Document
+    word = Document()
+    for i, page in enumerate(doc):
+        if i:
+            word.add_page_break()
+        for text, heading in _ocr_paragraphs(page):
+            word.add_heading(text, level=2) if heading else word.add_paragraph(text)
+    out = io.BytesIO()
+    word.save(out)
+    return out.getvalue()
+
+
+def _pdf2docx(content: bytes) -> bytes:
+    from pdf2docx import Converter
+    with tempfile.TemporaryDirectory() as d:
+        src, out = os.path.join(d, "in.pdf"), os.path.join(d, "out.docx")
+        with open(src, "wb") as f:
+            f.write(content)
+        cv = Converter(src)
+        try:
+            cv.convert(out, start=0, end=None)
+        finally:
+            cv.close()
+        with open(out, "rb") as f:
+            return f.read()
+
+
 @app.post("/tools/pdf-to-word")
 @_pdf_job
 def pdf_to_word(pdf: UploadFile = File(...)):
     """PDF dosyasını Word (.docx) belgesine dönüştürür."""
-    from pdf2docx import Converter
     content = pdf.file.read()
     doc = _validate_pdf(content)
-    ocr = 2 if _is_ocr_layer(doc) else 0  # pdf2docx görünmez metni yalnızca 2'de okur
+    docx_data = _ocr_to_docx(doc) if _is_ocr_layer(doc) else _pdf2docx(content)
     doc.close()
-    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp_in:
-        tmp_in.write(content)
-        tmp_in_path = tmp_in.name
-    tmp_out_path = tmp_in_path.replace(".pdf", ".docx")
-    try:
-        cv = Converter(tmp_in_path)
-        cv.convert(tmp_out_path, start=0, end=None, ocr=ocr)
-        cv.close()
-        with open(tmp_out_path, "rb") as f:
-            docx_data = f.read()
-    finally:
-        import os
-        os.unlink(tmp_in_path)
-        if os.path.exists(tmp_out_path):
-            os.unlink(tmp_out_path)
     stem = Path(pdf.filename).stem if pdf.filename else "document"
     log.info("PDF→Word")
     return Response(
@@ -736,16 +800,18 @@ _OFFICE_EXTS = {
 }
 
 
-def _soffice_to_pdf(content: bytes, suffix: str) -> bytes:
+def _soffice_to_pdf(content: bytes, suffix: str, stem: str = "") -> bytes:
     """LibreOffice headless ile bir Office belgesini PDF'e dönüştürür."""
     if not _SOFFICE_BIN:
         raise HTTPException(503, "Office dönüştürme şu an kullanılamıyor.")
     with tempfile.TemporaryDirectory() as d:
-        src = os.path.join(d, "input" + suffix)
+        # CSV'de dosya adı sayfa adı olur ve PDF'in üst bilgisine yazılır
+        name = re.sub(r"[^\w -]", "", stem)[:31].strip(" -") or "document"
+        src = os.path.join(d, name + suffix)
         with open(src, "wb") as f:
             f.write(content)
         # soffice yazılabilir bir HOME profili ister; geçici dizini kullan
-        env = {**os.environ, "HOME": d}
+        env = {**os.environ, "HOME": d, "LC_ALL": "C.UTF-8"}
         try:
             subprocess.run(
                 [_SOFFICE_BIN, "--headless", "--norestore", "--nologo",
@@ -754,7 +820,7 @@ def _soffice_to_pdf(content: bytes, suffix: str) -> bytes:
             )
         except subprocess.TimeoutExpired:
             raise HTTPException(504, "Dönüştürme zaman aşımına uğradı.")
-        out = os.path.join(d, "input.pdf")
+        out = os.path.join(d, name + ".pdf")
         if not os.path.exists(out) or os.path.getsize(out) == 0:
             raise HTTPException(422, "Belge PDF'e dönüştürülemedi. Dosya bozuk olabilir.")
         with open(out, "rb") as f:
@@ -771,8 +837,8 @@ async def office_to_pdf(file: UploadFile = File(...)):
     content = await file.read()
     if len(content) > 50 * 1024 * 1024:
         raise HTTPException(413, "Dosya 50 MB sınırını aşıyor.")
-    pdf_bytes = await asyncio.to_thread(_soffice_to_pdf, content, ext)
-    stem = Path(file.filename).stem if file.filename else "document"
+    stem = Path(file.filename).stem
+    pdf_bytes = await asyncio.to_thread(_soffice_to_pdf, content, ext, stem)
     log.info(f"Office→PDF | {len(pdf_bytes)} bayt")
     return Response(
         content=pdf_bytes,
@@ -1006,6 +1072,56 @@ def grayscale_pdf(pdf: UploadFile = File(...)):
     return _pdf_response(result, "grayscale.pdf")
 
 
+def _drop_missing_refs(doc: fitz.Document) -> bool:
+    """Dosyada artık olmayan nesnelere giden bağlantıları siler; bulduysa True döndürür.
+
+    Kalırlarsa kopyalanan sayfada başka nesnelere denk gelir ve sayfalar üst üste biner.
+    """
+    count = doc.xref_length()
+    exists = [False] * count
+    objects = {}
+    for xref in range(1, count):
+        try:
+            obj = doc.xref_object(xref, compressed=True)
+        except Exception:
+            continue
+        exists[xref] = obj != "null"
+        objects[xref] = obj
+    found = False
+
+    def keep(m):
+        nonlocal found
+        if int(m[1]) < count and exists[int(m[1])]:
+            return m[0]
+        found = True
+        return "null"
+
+    for xref, obj in objects.items():
+        new = re.sub(r"(?<![\d.])(\d+) \d+ R\b", keep, obj)
+        if new != obj:
+            doc.update_object(xref, new)
+    return found
+
+
+def _salvage_pages(doc: fitz.Document) -> fitz.Document:
+    """Yarım kalmış dosyadan, içeriği hâlâ dosyada olan sayfaları yeni bir belgeye alır."""
+    saved = fitz.open()
+    for i in range(len(doc)):
+        try:
+            page = doc[i]
+            streams = [x for x in page.get_contents() if x > 0 and doc.xref_is_stream(x)]
+            if not streams:
+                continue
+            doc.xref_set_key(page.xref, "Contents", "[" + " ".join(f"{x} 0 R" for x in streams) + "]")
+            page = doc.reload_page(page)
+            if not (page.get_text().strip() or page.get_images() or page.get_drawings()):
+                continue
+            saved.insert_pdf(doc, from_page=i, to_page=i)
+        except Exception:
+            continue
+    return saved
+
+
 @app.post("/tools/repair")
 @_pdf_job
 def repair_pdf(pdf: UploadFile = File(...)):
@@ -1017,18 +1133,18 @@ def repair_pdf(pdf: UploadFile = File(...)):
         raise HTTPException(400, "PDF açılamadı veya çok fazla hasar görmüş.")
     if doc.is_encrypted:
         raise HTTPException(423, "Şifreli PDF onarılamaz. Önce şifreyi kaldırın.")
-    try:
-        data = doc.tobytes(garbage=4, deflate=True, deflate_images=True,
-                           deflate_fonts=True, clean=True)
-    except Exception:
-        # Dosyanın bir kısmı yoksa bütünü kaydedilemez; açılabilen sayfaları kurtar
-        saved = fitz.open()
-        for i in range(len(doc)):
-            try:
-                saved.insert_pdf(doc, from_page=i, to_page=i)
-            except Exception:
-                continue
-        if not len(saved):
+    total = recovered = len(doc)
+    data = b""
+    if not (doc.is_repaired and _drop_missing_refs(doc)):
+        try:
+            data = doc.tobytes(garbage=4, deflate=True, deflate_images=True,
+                               deflate_fonts=True, clean=True)
+        except Exception:
+            pass
+    if not data:
+        saved = _salvage_pages(doc)
+        recovered = len(saved)
+        if not recovered:
             raise HTTPException(400, "PDF açılamadı veya çok fazla hasar görmüş.")
         data = saved.tobytes(garbage=3, deflate=True)
         saved.close()
@@ -1037,7 +1153,11 @@ def repair_pdf(pdf: UploadFile = File(...)):
     return Response(
         content=data,
         media_type="application/pdf",
-        headers={"Content-Disposition": 'attachment; filename="repaired.pdf"'},
+        headers={
+            "Content-Disposition": 'attachment; filename="repaired.pdf"',
+            # Site, eksik sayfa varsa kullanıcıyı uyarır
+            "X-Recovered-Pages": f"{recovered}/{total}",
+        },
     )
 
 
@@ -1217,6 +1337,7 @@ def pdf_to_images(
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for i in idxs:
             pix = doc[i].get_pixmap(matrix=mat, colorspace=fitz.csRGB)
+            pix.set_dpi(dpi, dpi)  # yoksa dosyada 96 yazar ve çıktı yanlış boyda basılır
             zf.writestr(f"page_{i + 1:03d}.{fmt}", pix.tobytes(output=fmt, jpg_quality=85))
     doc.close()
     buf.seek(0)
