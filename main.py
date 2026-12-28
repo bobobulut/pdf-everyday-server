@@ -50,6 +50,20 @@ app = FastAPI(title="PDF Tools API", version="3.0.0")
 # Sayfalar Cloudflare Pages'te, API ayrı adreste (Cloud Run) çalışır. Başka siteler
 # ücretsiz kotayı tüketmesin diye yalnızca kendi alan adlarımıza izin verilir.
 # Önizleme adresleri için: ALLOWED_ORIGIN_REGEX=https://([a-z0-9-]+\.)?PROJE\.pages\.dev
+_MAX_UPLOAD_MB = 150  # bir istekteki dosyaların toplamı; yüklenen dosya sunucuda bellekte durur
+
+
+@app.middleware("http")
+async def _limit_upload(request: Request, call_next):
+    """Çok büyük isteği, içeriğini hiç okumadan geri çevirir."""
+    length = request.headers.get("content-length", "")
+    if length.isdigit() and int(length) > (_MAX_UPLOAD_MB + 1) * 1024 * 1024:
+        return await _http_error(
+            request, HTTPException(413, f"Dosyaların toplamı {_MAX_UPLOAD_MB} MB sınırını aşıyor."))
+    return await call_next(request)
+
+
+# En son eklenen en dışta çalışır: yukarıdaki yanıt da CORS başlığını alır.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["https://www.pdfeveryday.com", "https://pdfeveryday.com"],
@@ -129,6 +143,51 @@ def _pdf_response(doc: fitz.Document, filename: str) -> Response:
         media_type="application/pdf",
         headers={"Content-Disposition": _attachment(filename)},
     )
+
+
+_PAGE_MAX_PIXELS = 25_000_000    # 200 DPI'da A2 sayfa; üstü 2 GB belleği zorlar
+_EXPORT_MAX_PIXELS = 60_000_000  # 300 DPI'da A1 sayfaya yakın
+_MAX_RESULT_MB = 400
+
+
+def _page_pixmap(page: fitz.Page, dpi: float, colorspace=fitz.csRGB, clip=None,
+                 max_pixels: int = _PAGE_MAX_PIXELS) -> tuple:
+    """Sayfayı resme çevirir, (resim, kullanılan dpi) döndürür.
+
+    PDF'te sayfa 5 metreye kadar çıkabilir: çok büyük sayfanın çözünürlüğü düşürülür.
+    """
+    area = page.rect if clip is None else clip
+    pixels = area.width * area.height * (dpi / 72) ** 2
+    if pixels > max_pixels:
+        dpi *= math.sqrt(max_pixels / pixels)
+    mat = fitz.Matrix(dpi / 72, dpi / 72)
+    return page.get_pixmap(matrix=mat, colorspace=colorspace, clip=clip), dpi
+
+
+def _small_image(pix: fitz.Pixmap) -> bytes:
+    """Resmi küçük olan biçimde kodlar: yazı ve çizimde PNG, taramada JPEG."""
+    png = pix.tobytes("png")
+    if len(png) < 300_000:
+        return png
+    jpg = pix.tobytes("jpg", jpg_quality=85)
+    return jpg if len(jpg) < len(png) * 0.7 else png
+
+
+def _put_page_image(doc: fitz.Document, page: fitz.Page, pix: fitz.Pixmap) -> None:
+    """Resmi sayfanın tamamına koyar; uzun belgede bellek dolmasın diye hemen sıkıştırır."""
+    xref = page.insert_image(page.rect, stream=_small_image(pix))
+    if doc.xref_get_key(xref, "Filter")[0] == "null":
+        doc.update_stream(xref, doc.xref_stream_raw(xref))
+
+
+def _check_total(files: List[UploadFile]) -> None:
+    if sum(f.size or 0 for f in files) > _MAX_UPLOAD_MB * 1024 * 1024:
+        raise HTTPException(413, f"Dosyaların toplamı {_MAX_UPLOAD_MB} MB sınırını aşıyor.")
+
+
+def _check_result_size(size: int) -> None:
+    if size > _MAX_RESULT_MB * 1024 * 1024:
+        raise HTTPException(413, "Sonuç çok büyük. Daha az sayfa veya daha düşük DPI seçin.")
 
 
 def _story_pdf_bytes(body_html: str, margin: int = 54) -> bytes:
@@ -333,6 +392,7 @@ def merge_pdfs(files: List[UploadFile] = File(...)):
     """Birden fazla PDF'i tek dosyada birleştirir."""
     if len(files) < 2:
         raise HTTPException(400, "En az 2 PDF dosyası gereklidir.")
+    _check_total(files)
     result = fitz.open()
     for f in files:
         doc = _validate_pdf(f.file.read())
@@ -759,22 +819,25 @@ def ocr_pdf_searchable(pdf: UploadFile = File(...), lang: str = Form("en")):
                     # Zaten gerçek metin katmanı var — dokunma
                     result.insert_pdf(doc, from_page=i, to_page=i)
                     continue
-                pix = page.get_pixmap(matrix=fitz.Matrix(200 / 72, 200 / 72),
-                                      colorspace=fitz.csRGB)
+                pix, dpi = _page_pixmap(page, 200)
                 img = PILImage.frombytes("RGB", (pix.width, pix.height), pix.samples)
             if lang in _CID_FONTS:
-                data = pytesseract.image_to_data(img, lang=tess_lang(lang), config="--dpi 200",
+                data = pytesseract.image_to_data(img, lang=tess_lang(lang), config=f"--dpi {dpi:.0f}",
                                                  output_type=pytesseract.Output.DICT)
                 with FITZ_LOCK:
                     result.insert_pdf(doc, from_page=i, to_page=i)
-                    _add_cjk_text_layer(result[-1], data, 72 / 200, lang)
+                    _add_cjk_text_layer(result[-1], data, 72 / dpi, lang)
             else:
                 page_pdf = pytesseract.image_to_pdf_or_hocr(img, extension="pdf",
                                                             lang=tess_lang(lang),
-                                                            config="--dpi 200")  # sayfa boyutu korunur
+                                                            config=f"--dpi {dpi:.0f}")
                 with FITZ_LOCK:
                     one = fitz.open("pdf", page_pdf)
-                    result.insert_pdf(one)
+                    if dpi < 200:  # tam sayıya yuvarlanan dpi sayfa boyutunu kaydırır
+                        new = result.new_page(width=page.rect.width, height=page.rect.height)
+                        new.show_pdf_page(new.rect, one, 0)
+                    else:
+                        result.insert_pdf(one)
                     one.close()
             ocr_count += 1
     except Exception as e:
@@ -962,13 +1025,13 @@ def pdf_to_pptx(pdf: UploadFile = File(...)):
     prs = Presentation()
     # Slayt boyutunu ilk sayfanın oranına ayarla (pt → EMU: 1pt = 12700 EMU)
     first = doc[0].rect
-    prs.slide_width = Emu(int(first.width * 12700))
-    prs.slide_height = Emu(int(first.height * 12700))
+    # PowerPoint'te slayt kenarı 1 ile 56 inç arasında olabilir (72 ile 4032 pt)
+    fit = min(1, 4032 / max(first.width, first.height))
+    prs.slide_width = Emu(int(max(first.width * fit, 72) * 12700))
+    prs.slide_height = Emu(int(max(first.height * fit, 72) * 12700))
     blank = prs.slide_layouts[6]
-    mat = fitz.Matrix(150 / 72, 150 / 72)
     for page in doc:
-        pix = page.get_pixmap(matrix=mat)
-        img = io.BytesIO(pix.tobytes("png"))
+        img = io.BytesIO(_small_image(_page_pixmap(page, 150)[0]))
         slide = prs.slides.add_slide(blank)
         slide.shapes.add_picture(img, 0, 0, width=prs.slide_width, height=prs.slide_height)
     n = len(doc)
@@ -1220,11 +1283,10 @@ def grayscale_pdf(pdf: UploadFile = File(...)):
     """PDF'i siyah-beyaza (grayscale) dönüştürür."""
     doc = _validate_pdf(pdf.file.read())
     result = fitz.open()
-    mat = fitz.Matrix(150 / 72, 150 / 72)
     for page in doc:
-        pix = page.get_pixmap(matrix=mat, colorspace=fitz.csGRAY)
+        pix, _ = _page_pixmap(page, 150, fitz.csGRAY)
         new_page = result.new_page(width=page.rect.width, height=page.rect.height)
-        new_page.insert_image(new_page.rect, pixmap=pix)
+        _put_page_image(result, new_page, pix)
     doc.close()
     log.info("Grayscale")
     return _pdf_response(result, "grayscale.pdf")
@@ -1483,8 +1545,6 @@ def pdf_to_images(
     fmt   = fmt if fmt in ("jpg", "png") else "jpg"
     dpi   = min(max(dpi, 72), 300)
     doc   = _validate_pdf(pdf.file.read())
-    scale = dpi / 72
-    mat   = fitz.Matrix(scale, scale)
 
     idxs = _parse_pages(pages, len(doc)) if pages.strip() else list(range(len(doc)))
     if not idxs:
@@ -1494,9 +1554,10 @@ def pdf_to_images(
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for i in idxs:
-            pix = doc[i].get_pixmap(matrix=mat, colorspace=fitz.csRGB)
-            pix.set_dpi(dpi, dpi)  # yoksa dosyada 96 yazar ve çıktı yanlış boyda basılır
+            pix, used = _page_pixmap(doc[i], dpi, max_pixels=_EXPORT_MAX_PIXELS)
+            pix.set_dpi(round(used), round(used))  # yoksa dosyada 96 yazar ve çıktı yanlış boyda basılır
             zf.writestr(f"page_{i + 1:03d}.{fmt}", pix.tobytes(output=fmt, jpg_quality=85))
+            _check_result_size(buf.tell())
     doc.close()
     buf.seek(0)
     log.info(f"PDF→Images | {fmt} {dpi}dpi")
@@ -1513,6 +1574,7 @@ def images_to_pdf(files: List[UploadFile] = File(...)):
     """Görselleri tek PDF'e birleştirir."""
     if not files:
         raise HTTPException(400, "En az bir görsel gereklidir.")
+    _check_total(files)
     result = fitz.open()
     for f in files:
         content = f.file.read()
@@ -1773,7 +1835,7 @@ def _ocr_image_areas(page: fitz.Page, lang: str, cache: dict, deadline: float) -
         key = (info["xref"], page.rotation, *place) if info["xref"] else None
         docs = cache.get(key) if key else None
         if docs is None:
-            pix = page.get_pixmap(dpi=250, clip=clip, colorspace=fitz.csRGB)
+            pix, _ = _page_pixmap(page, 250, clip=clip)
             img = PILImage.frombytes("RGB", (pix.width, pix.height), pix.samples)
             m = fitz.Matrix(info["transform"]) * page.rotation_matrix
             turned = round(math.degrees(math.atan2(m.b, m.a)) / 90) * 90 % 360
@@ -1881,7 +1943,6 @@ def compare_pdf(
     a = _validate_pdf(pdf1.file.read())
     b = _validate_pdf(pdf2.file.read())
     out = fitz.open()
-    mat = fitz.Matrix(130 / 72, 130 / 72)
     n = max(len(a), len(b))
 
     def _banner(page_w, msg, color):
@@ -1892,22 +1953,25 @@ def compare_pdf(
         in_a = i < len(a)
         in_b = i < len(b)
         if in_a and in_b:
-            pa = a[i].get_pixmap(matrix=mat, colorspace=fitz.csRGB)
-            pb = b[i].get_pixmap(matrix=mat, colorspace=fitz.csRGB)
+            pa, dpi_a = _page_pixmap(a[i], 130)
+            pb, dpi_b = _page_pixmap(b[i], 130)
+            if dpi_a != dpi_b:  # büyük sayfa küçültüldüyse ikisi aynı ölçekte olmalı
+                pa, _ = _page_pixmap(a[i], min(dpi_a, dpi_b))
+                pb, _ = _page_pixmap(b[i], min(dpi_a, dpi_b))
             arr_a = np.frombuffer(pa.samples, dtype=np.uint8).reshape(pa.height, pa.width, 3)
             arr_b = np.frombuffer(pb.samples, dtype=np.uint8).reshape(pb.height, pb.width, 3)
             h = min(arr_a.shape[0], arr_b.shape[0])
             w = min(arr_a.shape[1], arr_b.shape[1])
             ca, cb = arr_a[:h, :w], arr_b[:h, :w]
-            diff = np.abs(ca.astype(np.int16) - cb.astype(np.int16)).sum(axis=2) > 60
+            diff = (np.maximum(ca, cb) - np.minimum(ca, cb)).sum(axis=2, dtype=np.uint16) > 60
             result = cb.copy()
             # farklı pikselleri kırmızıya boya (yarı saydam etki için karıştır)
             result[diff] = (0.4 * cb[diff] + 0.6 * np.array([255, 60, 60])).astype(np.uint8)
             changed = int(diff.sum())
-            png = fitz.Pixmap(fitz.csRGB, w, h, result.tobytes(), False)
+            marked = fitz.Pixmap(fitz.csRGB, w, h, result.tobytes(), False)
             page_pt_w = a[i].rect.width
             pgr = out.new_page(width=page_pt_w, height=page_pt_w * h / w)
-            pgr.insert_image(pgr.rect, pixmap=png)
+            _put_page_image(out, pgr, marked)
             label = f"Page {i+1}: {'identical' if changed == 0 else str(changed) + ' pixels differ'}"
             pgr.insert_text(fitz.Point(6, 16), label, fontname="hebo", fontsize=9,
                             color=(0, 0.4, 0) if changed == 0 else (0.8, 0, 0))
@@ -2103,6 +2167,10 @@ _ERRORS_EN = {
         "The password cannot be empty.",
     "Bu PDF açmak için bir parola gerektiriyor. Parolayı biliyorsanız isteğe bağlı alana girip tekrar deneyin.":
         "This PDF needs a password to open. If you know it, enter it in the optional field and try again.",
+    "Dosyaların toplamı 150 MB sınırını aşıyor.":
+        "The files together exceed the 150 MB limit.",
+    "Sonuç çok büyük. Daha az sayfa veya daha düşük DPI seçin.":
+        "The result is too large. Choose fewer pages or a lower DPI.",
     "Dosya 10 MB sınırını aşıyor.":
         "The file exceeds the 10 MB limit.",
     "Dosya 25 MB sınırını aşıyor.":

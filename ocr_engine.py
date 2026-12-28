@@ -216,6 +216,10 @@ _RENDER_SIDE_MIN = 1700
 _DETECT_SIDE = 1500
 # Bir sayfada en çok bu kadar satır ikinci kez okunur
 _MAX_REREAD = 40
+# Sayfa en çok bu kadar eğikse düzeltilir (derece)
+_MAX_SKEW = 28
+# Kenar keskinliği bunun altındaki sayfa bulanıktır, okunmadan önce netleştirilir
+_BLUR_LIMIT = 0.27
 
 
 def _render_page(page) -> np.ndarray:
@@ -245,7 +249,7 @@ def _skew_angle(gray: np.ndarray) -> float:
         rows = cv2.warpAffine(ink, m, (w, h)).sum(axis=1, dtype=np.float64)
         return float(((rows[1:] - rows[:-1]) ** 2).sum())
 
-    best = max(np.arange(-12, 12.1, 1.0), key=sharpness)
+    best = max(np.arange(-_MAX_SKEW, _MAX_SKEW + 0.1, 1.0), key=sharpness)
     best = max(np.arange(best - 0.8, best + 0.81, 0.2), key=sharpness)
     return float(best) if sharpness(best) > 1.15 * sharpness(0) else 0.0
 
@@ -439,6 +443,21 @@ def _read_framed(gray: np.ndarray, items: List[dict]) -> None:
             break
 
 
+def _deblur(gray: np.ndarray) -> np.ndarray:
+    """Bulanık sayfayı netleştirir (Wiener süzgeci); net sayfaya dokunmaz."""
+    low, high = np.percentile(gray, (1, 95))
+    edges = np.percentile(np.abs(cv2.Laplacian(gray, cv2.CV_32F)), 99.5)
+    if edges >= _BLUR_LIMIT * max(high - low, 1):
+        return gray
+    h, w = gray.shape
+    pad = 16  # kenarlarda oluşan çizgiler sayfanın dışında kalsın
+    img = cv2.copyMakeBorder(gray, pad, pad + h % 2, pad, pad + w % 2, cv2.BORDER_REPLICATE).astype(np.float32)
+    fy, fx = np.fft.fftfreq(img.shape[0])[:, None], np.fft.rfftfreq(img.shape[1])[None]
+    blur = np.exp(-2 * (np.pi * 2.5) ** 2 * (fx ** 2 + fy ** 2)).astype(np.float32)  # sigma 2,5 piksel
+    sharp = np.fft.irfft2(np.fft.rfft2(img) * (blur / (blur ** 2 + 0.01)), s=img.shape)
+    return np.clip(sharp[pad:pad + h, pad:pad + w], 0, 255).astype(np.uint8)
+
+
 def _straighten(gray: np.ndarray) -> tuple:
     """(düzeltilmiş görüntü, düzeltilmiş noktaları gelen görüntüye geri taşıyan 3x3 matris)"""
     angle, back = _skew_angle(gray), np.eye(3)
@@ -532,7 +551,7 @@ def _to_page(shape: tuple) -> np.ndarray:
 def _ocr_rapid_items(gray: np.ndarray) -> List[dict]:
     """RapidOCR ile okur. Her satır için metin, kutu ve kutunun ait olduğu dönüş (turn) döner."""
     try:
-        straight, back = _straighten(gray)
+        straight, back = _straighten(_deblur(gray))
         items = [it for view in _find_lines(straight) for it in _read_items(*view)]
         for turn in {it["turn"] for it in items}:
             to_page = _to_page(gray.shape) @ back @ _unturn(straight.shape, turn)
