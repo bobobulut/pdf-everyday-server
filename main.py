@@ -825,6 +825,7 @@ def epub_to_pdf(epub: UploadFile = File(...)):
 
 # ── Office → PDF (LibreOffice headless) ──────────────────────────────────────
 _SOFFICE_BIN = shutil.which("soffice") or shutil.which("libreoffice")
+_FONTS_CONF = str(Path(__file__).with_name("fonts.conf"))
 _OFFICE_EXTS = {
     ".docx", ".doc", ".odt", ".rtf",
     ".xlsx", ".xls", ".ods", ".csv",
@@ -836,27 +837,30 @@ def _soffice_to_pdf(content: bytes, suffix: str, stem: str = "") -> bytes:
     """LibreOffice headless ile bir Office belgesini PDF'e dönüştürür."""
     if not _SOFFICE_BIN:
         raise HTTPException(503, "Office dönüştürme şu an kullanılamıyor.")
-    with tempfile.TemporaryDirectory() as d:
-        # CSV'de dosya adı sayfa adı olur ve PDF'in üst bilgisine yazılır
-        name = re.sub(r"[^\w -]", "", stem)[:31].strip(" -") or "document"
-        src = os.path.join(d, name + suffix)
-        with open(src, "wb") as f:
-            f.write(content)
-        # soffice yazılabilir bir HOME profili ister; geçici dizini kullan
-        env = {**os.environ, "HOME": d, "LC_ALL": "C.UTF-8"}
-        try:
-            subprocess.run(
-                [_SOFFICE_BIN, "--headless", "--norestore", "--nologo",
-                 "--convert-to", "pdf", "--outdir", d, src],
-                capture_output=True, timeout=120, env=env, check=False,
-            )
-        except subprocess.TimeoutExpired:
-            raise HTTPException(504, "Dönüştürme zaman aşımına uğradı.")
-        out = os.path.join(d, name + ".pdf")
-        if not os.path.exists(out) or os.path.getsize(out) == 0:
-            raise HTTPException(422, "Belge PDF'e dönüştürülemedi. Dosya bozuk olabilir.")
-        with open(out, "rb") as f:
-            return f.read()
+    # CSV'de dosya adı sayfa adı olur ve PDF'in üst bilgisine yazılır
+    name = re.sub(r"[^\w -]", "", stem)[:31].strip(" -") or "document"
+    # soffice nadiren hiçbir dosya üretmeden çıkar; aynı belge ikinci seferde dönüşür
+    for attempt in (1, 2):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, name + suffix)
+            with open(src, "wb") as f:
+                f.write(content)
+            # soffice yazılabilir bir HOME profili ister; geçici dizini kullan
+            env = {**os.environ, "HOME": d, "LC_ALL": "C.UTF-8", "FONTCONFIG_FILE": _FONTS_CONF}
+            try:
+                run = subprocess.run(
+                    [_SOFFICE_BIN, "--headless", "--norestore", "--nologo",
+                     "--convert-to", "pdf", "--outdir", d, src],
+                    capture_output=True, timeout=120, env=env, check=False,
+                )
+            except subprocess.TimeoutExpired:
+                raise HTTPException(504, "Dönüştürme zaman aşımına uğradı.")
+            out = os.path.join(d, name + ".pdf")
+            if os.path.exists(out) and os.path.getsize(out) > 0:
+                with open(out, "rb") as f:
+                    return f.read()
+            log.warning(f"soffice PDF üretmedi | deneme {attempt} | çıkış kodu {run.returncode}")
+    raise HTTPException(422, "Belge PDF'e dönüştürülemedi. Dosya bozuk olabilir.")
 
 
 @app.post("/tools/office-to-pdf")
