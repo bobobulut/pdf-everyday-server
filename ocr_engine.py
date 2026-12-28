@@ -13,6 +13,7 @@ import re
 import hashlib
 import logging
 import threading
+import time
 import unicodedata
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -28,22 +29,45 @@ log = logging.getLogger("pdf-tools")
 FITZ_LOCK = threading.RLock()
 
 # ── OCR Sonuç Önbelleği ───────────────────────────────────────────────────────
-# Anahtar: (pdf_sha256, page_idx, dil) → List[str] (sayfanın çıkarılmış satırları)
+# Anahtar: (pdf_sha256, page_idx, dil) → sayfanın okunmuş satırları
 # Aynı PDF farklı kodlarla tekrar arandığında OCR tamamen atlanır.
 _CACHE_MAX_PAGES = 500   # ~500 sayfa metni bellekte tutulur (birkaç MB)
-_page_cache: "OrderedDict[tuple, List[str]]" = OrderedDict()
+# Metinler okunduktan _CACHE_SECONDS sonra bellekten silinir; tekrar arama süreyi uzatmaz.
+_CACHE_SECONDS = 600
+_page_cache: "OrderedDict[tuple, tuple]" = OrderedDict()  # anahtar → (okunma zamanı, satırlar)
 _cache_lock = threading.Lock()
+
+
+def _cache_purge() -> None:
+    """Süresi dolan metinleri siler (_cache_lock tutulurken çağrılır)."""
+    limit = time.monotonic() - _CACHE_SECONDS
+    for key in [k for k, (read_at, _) in _page_cache.items() if read_at <= limit]:
+        del _page_cache[key]
+
+
+def _cache_cleaner() -> None:
+    while True:
+        time.sleep(30)
+        with _cache_lock:
+            _cache_purge()
+
+
+threading.Thread(target=_cache_cleaner, daemon=True, name="ocr-cache-cleaner").start()
+
 
 def _cache_get(key: tuple):
     with _cache_lock:
+        _cache_purge()
         if key in _page_cache:
             _page_cache.move_to_end(key)
-            return _page_cache[key]
+            return _page_cache[key][1]
     return None
 
-def _cache_put(key: tuple, lines: List[str]):
+
+def _cache_put(key: tuple, lines: List[dict]):
     with _cache_lock:
-        _page_cache[key] = lines
+        _cache_purge()
+        _page_cache[key] = (time.monotonic(), lines)
         _page_cache.move_to_end(key)
         while len(_page_cache) > _CACHE_MAX_PAGES:
             _page_cache.popitem(last=False)
@@ -557,7 +581,7 @@ def _find_all_matches(aranan_norm: str, items: List[dict]) -> List[dict]:
         for i in range(cnt):
             found.append({
                 "rep": rep_tokens[i] if i < len(rep_tokens) else line.strip()[:80],
-                "cx": it.get("cx"), "cy": it.get("cy"), "box": it.get("box"),
+                "cx": it.get("cx"), "cy": it.get("cy"), "box": it.get("box"), "line": id(it),
             })
     return found
 
@@ -744,7 +768,9 @@ def _process_page(
             box = o.get("box")
             # Aynı sayfada bu koda ait önceki bir geçişle kutusu örtüşüyorsa (aynı yer)
             # atla → çift/iç içe kutu sayımı önlenir; farklı yerdeki gerçek tekrarlar korunur.
-            if box is not None and any(_boxes_overlap(box, k.get("box")) for k in kept):
+            # Aynı satırda iki kez yazılmış kod iki geçiştir.
+            if box is not None and any(_boxes_overlap(box, k.get("box")) for k in kept
+                                       if "line" not in o or k.get("line") != o["line"]):
                 continue
             kept.append(o)
             matches.append((kod, o["rep"]))
