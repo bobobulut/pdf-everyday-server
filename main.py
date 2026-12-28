@@ -1,0 +1,1536 @@
+"""
+main.py — PDF Tools Web Service
+Çalıştır: python3 -m uvicorn main:app --reload --port 8000
+"""
+
+import asyncio
+import email
+import email.policy
+import functools
+import html
+import io
+import json
+import logging
+import math
+import os
+import re
+import shutil
+import subprocess
+import zipfile
+from html.parser import HTMLParser
+from pathlib import Path
+from urllib.parse import quote
+from typing import List
+
+import fitz  # PyMuPDF
+import tempfile
+
+try:
+    import extract_msg
+except ImportError:
+    extract_msg = None
+from fastapi import FastAPI, File, Form, UploadFile, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import (
+    Response,
+    StreamingResponse,
+)
+
+from ocr_engine import FITZ_LOCK, pdf_ara, active_engine
+
+logging.basicConfig(level=logging.INFO)
+# Gizlilik: dosya adı, arama terimi veya belge içeriği LOGLANMAZ (sitede böyle söz veriyoruz).
+log = logging.getLogger("pdf-tools")
+
+app = FastAPI(title="PDF Tools API", version="3.0.0")
+
+# Sayfalar Cloudflare Pages'te, API ayrı adreste (Cloud Run) çalışır. Başka siteler
+# ücretsiz kotayı tüketmesin diye yalnızca kendi alan adlarımıza izin verilir.
+# Önizleme adresleri için: ALLOWED_ORIGIN_REGEX=https://([a-z0-9-]+\.)?PROJE\.pages\.dev
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["https://www.pdfeveryday.com", "https://pdfeveryday.com"],
+    allow_origin_regex=os.environ.get("ALLOWED_ORIGIN_REGEX") or None,
+    allow_methods=["POST", "GET"],
+    allow_headers=["*"],
+    expose_headers=["X-Unsearched-Pages"],
+)
+
+# ── Yardımcı Fonksiyonlar ─────────────────────────────────────────────────────
+
+def sse(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def _parse_pages(pages_str: str, total: int) -> list:
+    """'1-3,5,7-10' → sıralı, benzersiz 0-indexed sayfa listesi."""
+    result = set()
+    for part in pages_str.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-", 1)
+            try:
+                result.update(range(max(1, int(a)) - 1, min(total, int(b))))
+            except ValueError:
+                pass
+        else:
+            try:
+                p = int(part)
+                if 1 <= p <= total:
+                    result.add(p - 1)
+            except ValueError:
+                pass
+    return sorted(result)
+
+
+def _attachment(filename: str) -> str:
+    """Content-Disposition değeri. HTTP başlıkları yalnızca Latin-1 taşır; ş, ğ, ı, İ gibi
+    harfler RFC 5987 (filename*) ile gönderilir, eski istemciler ASCII yedeği görür."""
+    ascii_name = re.sub(r'[^A-Za-z0-9 ._()-]', "_", filename)
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename, safe='')}"
+
+
+def _pdf_job(fn):
+    """PDF işleyen endpoint'ler için: iş parçacığında ve sırayla çalıştırır.
+
+    Endpoint `def` olduğundan FastAPI onu iş parçacığına alır, sunucu bu sırada diğer
+    isteklere yanıt verir. PyMuPDF aynı anda birden çok iş parçacığından kullanılamaz;
+    kilit bunun içindir.
+    """
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        with FITZ_LOCK:
+            return fn(*args, **kwargs)
+    return run
+
+
+def _pdf_response(doc: fitz.Document, filename: str) -> Response:
+    """PyMuPDF dökümanını optimize edilmiş PDF Response olarak döndürür."""
+    data = doc.tobytes(
+        garbage=4, deflate=True, deflate_images=True,
+        deflate_fonts=True, clean=True
+    )
+    doc.close()
+    return Response(
+        content=data,
+        media_type="application/pdf",
+        headers={"Content-Disposition": _attachment(filename)},
+    )
+
+
+def _story_pdf_bytes(body_html: str, margin: int = 54) -> bytes:
+    """Bir HTML gövdesini Unicode-güvenli, otomatik sayfalanan A4 PDF'e çevirir.
+
+    PyMuPDF Story + DocumentWriter kullanır. Yerleşik 'helv'/'hebo' fontları
+    yalnızca Latin-1 destekler ve Türkçe karakterleri (ı, İ, ş, ğ) bozar;
+    Story ise gömülü Unicode fontlarla doğru render eder ve uzun içeriği
+    birden çok sayfaya kendiliğinden böler.
+    """
+    full_html = (
+        "<html><head><meta charset='utf-8'><style>"
+        "*{font-family:sans-serif;}"
+        "body{font-size:11px;line-height:1.5;color:#111827;}"
+        "h1{font-size:16px;margin:0 0 10px;}"
+        ".hdr{font-size:10px;color:#374151;margin:2px 0;}"
+        ".hdr b{color:#111827;}"
+        ".att{font-size:9.5px;color:#6b7280;font-style:italic;margin-top:6px;}"
+        "hr{border:none;border-top:1px solid #d1d5db;margin:12px 0;}"
+        "pre{font-family:monospace;white-space:pre-wrap;word-wrap:break-word;"
+        "margin:0;font-size:10px;}"
+        ".body{white-space:pre-wrap;word-wrap:break-word;}"
+        "</style></head><body>" + body_html + "</body></html>"
+    )
+    buf = io.BytesIO()
+    story = fitz.Story(html=full_html)
+    writer = fitz.DocumentWriter(buf)
+    media = fitz.paper_rect("a4")
+    where = media + (margin, margin, -margin, -margin)
+    more = 1
+    guard = 0
+    while more and guard < 5000:
+        dev = writer.begin_page(media)
+        more, _ = story.place(where)
+        story.draw(dev)
+        writer.end_page()
+        guard += 1
+    writer.close()
+    buf.seek(0)
+    return buf.read()
+
+
+def _validate_pdf(content: bytes, max_mb: int = 50, allow_locked: bool = False) -> fitz.Document:
+    """PDF boyutunu kontrol edip dökümanı açar. Açılış parolası isteyen dosyada 423 döner."""
+    if len(content) > max_mb * 1024 * 1024:
+        raise HTTPException(413, f"Dosya {max_mb} MB sınırını aşıyor.")
+    try:
+        doc = fitz.open(stream=content, filetype="pdf")
+    except Exception:
+        raise HTTPException(400, "Geçersiz veya bozuk PDF dosyası.")
+    if doc.needs_pass and not allow_locked:
+        doc.close()
+        raise HTTPException(423, "Bu PDF şifreli. Önce Şifre Kaldır aracıyla şifresini kaldırın.")
+    return doc
+
+
+def _parse_page_order(pages_str: str, total: int) -> list:
+    """'3,1,2,5' → [2, 0, 1, 4] — sırayı korur, tekrarları dahil eder (0-indexed)."""
+    result = []
+    for part in pages_str.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            p = int(part)
+            if 1 <= p <= total:
+                result.append(p - 1)
+        except ValueError:
+            pass
+    return result
+
+
+# ── OCR Arama Endpoint (SSE Akışı) ───────────────────────────────────────────
+
+@app.post("/ara")
+async def ara(
+    pdf: UploadFile = File(...),
+    kodlar: str = Form(...),
+):
+    """PDF içinde kod/metin arar — canlı SSE akışıyla sonuç gönderir."""
+    if not pdf.filename or not pdf.filename.lower().endswith(".pdf"):
+        raise HTTPException(400, "Sadece PDF dosyası yükleyebilirsiniz.")
+
+    icerik = await pdf.read()
+    if len(icerik) > 50 * 1024 * 1024:
+        raise HTTPException(413, "Dosya 50 MB sınırını aşıyor.")
+
+    def _kontrol():
+        with FITZ_LOCK:
+            _validate_pdf(icerik).close()
+    await asyncio.to_thread(_kontrol)
+
+    kod_listesi = [k.strip() for k in kodlar.split() if k.strip()]
+    if not kod_listesi:
+        raise HTTPException(400, "En az bir arama kodu giriniz.")
+    if len(kod_listesi) > 20:
+        raise HTTPException(400, "En fazla 20 kod aranabilir.")
+
+    dosya_adi = pdf.filename
+    log.info(f"Arama | {len(kod_listesi)} terim")
+
+    async def generate():
+        loop  = asyncio.get_event_loop()
+        queue: asyncio.Queue = asyncio.Queue()
+
+        def progress_cb(taranmis: int, toplam: int):
+            loop.call_soon_threadsafe(
+                queue.put_nowait,
+                {"type": "progress", "taranmis": taranmis, "toplam": toplam},
+            )
+
+        def found_cb(kod: str, bulunan: str, sayfa: int):
+            loop.call_soon_threadsafe(
+                queue.put_nowait,
+                {"type": "found", "kod": kod, "bulunan": bulunan, "sayfa": sayfa},
+            )
+
+        future = loop.run_in_executor(
+            None, pdf_ara, icerik, kod_listesi, progress_cb, found_cb
+        )
+
+        while not future.done():
+            try:
+                msg = await asyncio.wait_for(queue.get(), timeout=0.15)
+                yield sse(msg.get("type", "progress"), msg)
+            except asyncio.TimeoutError:
+                pass
+
+        while not queue.empty():
+            msg = queue.get_nowait()
+            yield sse(msg.get("type", "progress"), msg)
+
+        try:
+            sonuc = await future
+            yield sse("result", {
+                "dosya_adi": dosya_adi,
+                "toplam_sayfa": sonuc["toplam_sayfa"],
+                "ocr_aktif": sonuc.get("ocr_aktif", False),
+                "sonuclar": sonuc["sonuclar"],
+                "sira": sonuc.get("sira", []),
+            })
+        except Exception as e:
+            log.error(f"OCR hatası: {e}", exc_info=True)
+            yield sse("error", {"detail": f"PDF işlenirken hata oluştu: {type(e).__name__}"})
+
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+# ── PDF Araçları ──────────────────────────────────────────────────────────────
+
+@app.post("/tools/merge")
+@_pdf_job
+def merge_pdfs(files: List[UploadFile] = File(...)):
+    """Birden fazla PDF'i tek dosyada birleştirir."""
+    if len(files) < 2:
+        raise HTTPException(400, "En az 2 PDF dosyası gereklidir.")
+    result = fitz.open()
+    for f in files:
+        doc = _validate_pdf(f.file.read())
+        result.insert_pdf(doc)
+        doc.close()
+    log.info(f"Merge | {len(files)} dosya")
+    return _pdf_response(result, "merged.pdf")
+
+
+@app.post("/tools/split")
+@_pdf_job
+def split_pdf(
+    pdf: UploadFile = File(...),
+    pages: str = Form(...),
+):
+    """Belirtilen sayfaları çıkarır. Örn: '1-3, 5, 7-10'"""
+    content   = pdf.file.read()
+    doc       = _validate_pdf(content)
+    page_list = _parse_pages(pages, len(doc))
+    if not page_list:
+        doc.close()
+        raise HTTPException(400, "Geçerli bir sayfa aralığı giriniz.")
+    result = fitz.open()
+    for p in page_list:
+        result.insert_pdf(doc, from_page=p, to_page=p)
+    doc.close()
+    log.info(f"Split | {len(page_list)} sayfa")
+    return _pdf_response(result, "split.pdf")
+
+
+@app.post("/tools/split-ranges")
+@_pdf_job
+def split_pdf_ranges(
+    pdf: UploadFile = File(...),
+    ranges: str = Form(...),
+):
+    """Her aralık için ayrı PDF üretir; ZIP döndürür."""
+    content = pdf.file.read()
+    doc     = _validate_pdf(content)
+    total   = len(doc)
+
+    try:
+        range_list = json.loads(ranges)
+        if not isinstance(range_list, list) or len(range_list) == 0:
+            raise ValueError("empty")
+    except Exception:
+        doc.close()
+        raise HTTPException(400, "Geçersiz aralık formatı.")
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for i, r in enumerate(range_list):
+            fr = max(1, int(r.get("from", 1))) - 1
+            to = min(total, int(r.get("to", total))) - 1
+            if fr > to:
+                fr, to = to, fr
+            part = fitz.open()
+            for p in range(fr, to + 1):
+                part.insert_pdf(doc, from_page=p, to_page=p)
+            pdf_data = part.tobytes(garbage=4, deflate=True, deflate_images=True, deflate_fonts=True)
+            part.close()
+            zf.writestr(f"range_{i + 1:02d}.pdf", pdf_data)
+    doc.close()
+    buf.seek(0)
+    log.info(f"SplitRanges | {len(range_list)} aralık")
+    return Response(
+        content=buf.read(),
+        media_type="application/zip",
+        headers={"Content-Disposition": 'attachment; filename="split_ranges.zip"'},
+    )
+
+
+@app.post("/tools/organize")
+@_pdf_job
+def organize_pdf(
+    pdf: UploadFile = File(...),
+    pages: str = Form(...),
+):
+    """Sayfaları kullanıcı sırasına göre yeniden düzenler / siler.
+    pages = '3,1,2,5' — sıra korunur, tekrar edilebilir, silinen sayfalar hariç."""
+    content    = pdf.file.read()
+    doc        = _validate_pdf(content)
+    page_order = _parse_page_order(pages, len(doc))
+    if not page_order:
+        doc.close()
+        raise HTTPException(400, "Geçerli bir sayfa listesi giriniz.")
+    result = fitz.open()
+    for p in page_order:
+        result.insert_pdf(doc, from_page=p, to_page=p)
+    doc.close()
+    log.info(f"Organize | {len(page_order)} sayfa")
+    return _pdf_response(result, "organized.pdf")
+
+
+@app.post("/tools/pdf-to-word")
+@_pdf_job
+def pdf_to_word(pdf: UploadFile = File(...)):
+    """PDF dosyasını Word (.docx) belgesine dönüştürür."""
+    from pdf2docx import Converter
+    content = pdf.file.read()
+    doc = _validate_pdf(content)
+    doc.close()
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp_in:
+        tmp_in.write(content)
+        tmp_in_path = tmp_in.name
+    tmp_out_path = tmp_in_path.replace(".pdf", ".docx")
+    try:
+        cv = Converter(tmp_in_path)
+        cv.convert(tmp_out_path, start=0, end=None)
+        cv.close()
+        with open(tmp_out_path, "rb") as f:
+            docx_data = f.read()
+    finally:
+        import os
+        os.unlink(tmp_in_path)
+        if os.path.exists(tmp_out_path):
+            os.unlink(tmp_out_path)
+    stem = Path(pdf.filename).stem if pdf.filename else "document"
+    log.info("PDF→Word")
+    return Response(
+        content=docx_data,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={"Content-Disposition": _attachment(f"{stem}.docx")},
+    )
+
+
+@app.post("/tools/extract-text")
+@_pdf_job
+def extract_text(pdf: UploadFile = File(...)):
+    """PDF içindeki tüm metni .txt olarak döndürür."""
+    doc = _validate_pdf(pdf.file.read())
+    lines = []
+    for i, page in enumerate(doc):
+        text = page.get_text("text").strip()
+        if text:
+            lines.append(f"--- Page {i + 1} ---\n{text}")
+    doc.close()
+    result = "\n\n".join(lines) if lines else "(No text found in this PDF)"
+    stem = Path(pdf.filename).stem if pdf.filename else "extracted"
+    log.info("ExtractText")
+    return Response(
+        content=result.encode("utf-8"),
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": _attachment(f"{stem}.txt")},
+    )
+
+
+@app.post("/tools/extract-images")
+@_pdf_job
+def extract_images(pdf: UploadFile = File(...)):
+    """PDF içindeki gömülü görselleri ZIP olarak döndürür."""
+    doc = _validate_pdf(pdf.file.read())
+    buf = io.BytesIO()
+    count = 0
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for page_num, page in enumerate(doc):
+            for img_index, img in enumerate(page.get_images(full=True)):
+                xref = img[0]
+                try:
+                    base = doc.extract_image(xref)
+                    img_bytes = base["image"]
+                    ext = base["ext"]
+                    zf.writestr(f"page{page_num + 1:03d}_img{img_index + 1:02d}.{ext}", img_bytes)
+                    count += 1
+                except Exception:
+                    pass
+    doc.close()
+    if count == 0:
+        raise HTTPException(400, "Bu PDF'de gömülü görsel bulunamadı.")
+    buf.seek(0)
+    log.info(f"ExtractImages | {count} görsel")
+    return Response(
+        content=buf.read(),
+        media_type="application/zip",
+        headers={"Content-Disposition": 'attachment; filename="extracted_images.zip"'},
+    )
+
+
+@app.post("/tools/pdf-to-html")
+@_pdf_job
+def pdf_to_html(pdf: UploadFile = File(...)):
+    """PDF'i HTML belgesine dönüştürür (metin + konumlama korunur)."""
+    doc = _validate_pdf(pdf.file.read())
+    stem = Path(pdf.filename).stem if pdf.filename else "document"
+    parts = []
+    for i, page in enumerate(doc):
+        parts.append(f"<!-- Page {i + 1} -->\n" + page.get_text("html"))
+    doc.close()
+    html = (
+        "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\"/>\n"
+        f"<title>{stem}</title>\n</head>\n<body>\n"
+        + "\n<hr style=\"margin:24px 0\"/>\n".join(parts)
+        + "\n</body>\n</html>"
+    )
+    log.info("PDF→HTML")
+    return Response(
+        content=html.encode("utf-8"),
+        media_type="text/html; charset=utf-8",
+        headers={"Content-Disposition": _attachment(f"{stem}.html")},
+    )
+
+
+@app.post("/tools/text-to-pdf")
+@_pdf_job
+def text_to_pdf(txt: UploadFile = File(...)):
+    """Düz metin (.txt) dosyasını sayfalanmış A4 PDF'e dönüştürür."""
+    content = txt.file.read()
+    if len(content) > 10 * 1024 * 1024:
+        raise HTTPException(413, "Metin dosyası 10 MB sınırını aşıyor.")
+    try:
+        text = content.decode("utf-8")
+    except UnicodeDecodeError:
+        text = content.decode("latin-1", errors="replace")
+    if not text.strip():
+        raise HTTPException(400, "Dosya boş veya okunamadı.")
+
+    # Unicode-güvenli render (Türkçe vb. karakterleri doğru basar, otomatik sayfalar)
+    body_html = "<pre>" + html.escape(text) + "</pre>"
+    pdf_bytes = _story_pdf_bytes(body_html)
+
+    stem = Path(txt.filename).stem if txt.filename else "text"
+    log.info("Text→PDF")
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": _attachment(f"{stem}.pdf")},
+    )
+
+
+@app.post("/tools/ocr-pdf")
+def ocr_pdf_searchable(pdf: UploadFile = File(...)):
+    """Taranmış PDF'e görünmez OCR metin katmanı ekler → aranabilir/seçilebilir PDF.
+
+    Metin katmanı zaten olan sayfalar olduğu gibi kopyalanır; yalnızca görüntü
+    sayfaları OCR'lanır (Tesseract'ın searchable-PDF çıktısı sayfa sayfa
+    birleştirilir). Görünüm piksel piksel aynı kalır — metin görünmezdir.
+    """
+    import pytesseract
+    from PIL import Image as PILImage
+
+    # Kilit yalnızca PyMuPDF adımlarında tutulur; uzun süren Tesseract kilitsiz çalışır.
+    with FITZ_LOCK:
+        doc = _validate_pdf(pdf.file.read())
+        n = len(doc)
+        if n > 60:
+            doc.close()
+            raise HTTPException(400, "OCR için en fazla 60 sayfa desteklenir.")
+        result = fitz.open()
+
+    ocr_count = 0
+    try:
+        for i in range(n):
+            with FITZ_LOCK:
+                page = doc[i]
+                if len(page.get_text().strip()) >= 30:
+                    # Zaten gerçek metin katmanı var — dokunma
+                    result.insert_pdf(doc, from_page=i, to_page=i)
+                    continue
+                pix = page.get_pixmap(matrix=fitz.Matrix(200 / 72, 200 / 72),
+                                      colorspace=fitz.csRGB)
+                img = PILImage.frombytes("RGB", (pix.width, pix.height), pix.samples)
+            page_pdf = pytesseract.image_to_pdf_or_hocr(img, extension="pdf",
+                                                        lang="eng+tur",
+                                                        config="--dpi 200")  # sayfa boyutu korunur
+            with FITZ_LOCK:
+                one = fitz.open("pdf", page_pdf)
+                result.insert_pdf(one)
+                one.close()
+            ocr_count += 1
+    except Exception as e:
+        log.warning(f"OCR-PDF hatası: {e}")
+        raise HTTPException(422, "OCR işlemi başarısız oldu. Dosya bozuk olabilir.")
+    finally:
+        with FITZ_LOCK:
+            doc.close()
+    stem = Path(pdf.filename).stem if pdf.filename else "document"
+    log.info(f"OCR→PDF | {n} sayfa, {ocr_count} OCR'landı")
+    with FITZ_LOCK:
+        return _pdf_response(result, f"{stem}_searchable.pdf")
+
+
+@app.post("/tools/html-to-pdf")
+@_pdf_job
+def html_file_to_pdf(file: UploadFile = File(...)):
+    """Bir HTML dosyasını PDF'e dönüştürür (Story — temel HTML/inline CSS)."""
+    name = (file.filename or "").lower()
+    if not (name.endswith(".html") or name.endswith(".htm")):
+        raise HTTPException(400, "Lütfen bir .html dosyası yükleyin.")
+    content = file.file.read()
+    if len(content) > 10 * 1024 * 1024:
+        raise HTTPException(413, "Dosya 10 MB sınırını aşıyor.")
+    try:
+        text = content.decode("utf-8")
+    except UnicodeDecodeError:
+        text = content.decode("latin-1", errors="replace")
+    if not text.strip():
+        raise HTTPException(400, "Dosya boş veya okunamadı.")
+    # script blokları render edilmez; Story'ye temiz içerik ver
+    text = re.sub(r"<script\b.*?</script>", "", text, flags=re.S | re.I)
+    try:
+        buf = io.BytesIO()
+        story = fitz.Story(html=text)
+        writer = fitz.DocumentWriter(buf)
+        media = fitz.paper_rect("a4")
+        where = media + (36, 36, -36, -36)
+        more, guard = 1, 0
+        while more and guard < 5000:
+            dev = writer.begin_page(media)
+            more, _ = story.place(where)
+            story.draw(dev)
+            writer.end_page()
+            guard += 1
+        writer.close()
+        buf.seek(0)
+        pdf_bytes = buf.read()
+    except Exception:
+        raise HTTPException(422, "HTML dönüştürülemedi. Dosya bozuk olabilir.")
+    stem = Path(file.filename).stem if file.filename else "webpage"
+    log.info(f"HTML→PDF | {len(pdf_bytes)} bayt")
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": _attachment(f"{stem}.pdf")},
+    )
+
+
+@app.post("/tools/epub-to-pdf")
+@_pdf_job
+def epub_to_pdf(epub: UploadFile = File(...)):
+    """EPUB e-kitabını PDF'e dönüştürür."""
+    content = epub.file.read()
+    if len(content) > 50 * 1024 * 1024:
+        raise HTTPException(413, "Dosya 50 MB sınırını aşıyor.")
+    try:
+        src = fitz.open(stream=content, filetype="epub")
+    except Exception:
+        raise HTTPException(400, "Geçersiz veya bozuk EPUB dosyası.")
+    pdf_bytes = src.convert_to_pdf()
+    src.close()
+    result = fitz.open("pdf", pdf_bytes)
+    stem = Path(epub.filename).stem if epub.filename else "ebook"
+    log.info(f"EPUB→PDF | {len(result)} sayfa")
+    return _pdf_response(result, f"{stem}.pdf")
+
+
+# ── Office → PDF (LibreOffice headless) ──────────────────────────────────────
+_SOFFICE_BIN = shutil.which("soffice") or shutil.which("libreoffice")
+_OFFICE_EXTS = {
+    ".docx", ".doc", ".odt", ".rtf",
+    ".xlsx", ".xls", ".ods", ".csv",
+    ".pptx", ".ppt", ".odp",
+}
+
+
+def _soffice_to_pdf(content: bytes, suffix: str) -> bytes:
+    """LibreOffice headless ile bir Office belgesini PDF'e dönüştürür."""
+    if not _SOFFICE_BIN:
+        raise HTTPException(503, "Office dönüştürme şu an kullanılamıyor.")
+    with tempfile.TemporaryDirectory() as d:
+        src = os.path.join(d, "input" + suffix)
+        with open(src, "wb") as f:
+            f.write(content)
+        # soffice yazılabilir bir HOME profili ister; geçici dizini kullan
+        env = {**os.environ, "HOME": d}
+        try:
+            subprocess.run(
+                [_SOFFICE_BIN, "--headless", "--norestore", "--nologo",
+                 "--convert-to", "pdf", "--outdir", d, src],
+                capture_output=True, timeout=120, env=env, check=False,
+            )
+        except subprocess.TimeoutExpired:
+            raise HTTPException(504, "Dönüştürme zaman aşımına uğradı.")
+        out = os.path.join(d, "input.pdf")
+        if not os.path.exists(out) or os.path.getsize(out) == 0:
+            raise HTTPException(422, "Belge PDF'e dönüştürülemedi. Dosya bozuk olabilir.")
+        with open(out, "rb") as f:
+            return f.read()
+
+
+@app.post("/tools/office-to-pdf")
+async def office_to_pdf(file: UploadFile = File(...)):
+    """Word / Excel / PowerPoint (ve ODF/RTF/CSV) belgelerini PDF'e dönüştürür."""
+    name = (file.filename or "").lower()
+    ext = os.path.splitext(name)[1]
+    if ext not in _OFFICE_EXTS:
+        raise HTTPException(400, "Desteklenmeyen dosya türü. Word, Excel veya PowerPoint yükleyin.")
+    content = await file.read()
+    if len(content) > 50 * 1024 * 1024:
+        raise HTTPException(413, "Dosya 50 MB sınırını aşıyor.")
+    pdf_bytes = await asyncio.to_thread(_soffice_to_pdf, content, ext)
+    stem = Path(file.filename).stem if file.filename else "document"
+    log.info(f"Office→PDF | {len(pdf_bytes)} bayt")
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": _attachment(f"{stem}.pdf")},
+    )
+
+
+@app.post("/tools/pdf-to-pptx")
+@_pdf_job
+def pdf_to_pptx(pdf: UploadFile = File(...)):
+    """Her PDF sayfasını bir slayta görsel olarak yerleştirerek PPTX üretir."""
+    from pptx import Presentation
+    from pptx.util import Emu
+
+    doc = _validate_pdf(pdf.file.read())
+    prs = Presentation()
+    # Slayt boyutunu ilk sayfanın oranına ayarla (pt → EMU: 1pt = 12700 EMU)
+    first = doc[0].rect
+    prs.slide_width = Emu(int(first.width * 12700))
+    prs.slide_height = Emu(int(first.height * 12700))
+    blank = prs.slide_layouts[6]
+    mat = fitz.Matrix(150 / 72, 150 / 72)
+    for page in doc:
+        pix = page.get_pixmap(matrix=mat)
+        img = io.BytesIO(pix.tobytes("png"))
+        slide = prs.slides.add_slide(blank)
+        slide.shapes.add_picture(img, 0, 0, width=prs.slide_width, height=prs.slide_height)
+    n = len(doc)
+    doc.close()
+    buf = io.BytesIO()
+    prs.save(buf)
+    buf.seek(0)
+    stem = Path(pdf.filename).stem if pdf.filename else "slides"
+    log.info(f"PDF→PPTX | {n} slayt")
+    return Response(
+        content=buf.read(),
+        media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        headers={"Content-Disposition": _attachment(f"{stem}.pptx")},
+    )
+
+
+class _HTMLTextExtractor(HTMLParser):
+    """E-posta HTML gövdelerini düz metne çeviren minimal parser (script/style atlanır)."""
+
+    _BLOCK_TAGS = {"br", "p", "div", "tr", "li", "h1", "h2", "h3", "h4"}
+
+    def __init__(self):
+        super().__init__()
+        self._parts: List[str] = []
+        self._skip = False
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style"):
+            self._skip = True
+        elif tag in self._BLOCK_TAGS:
+            self._parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style"):
+            self._skip = False
+
+    def handle_data(self, data):
+        if not self._skip:
+            self._parts.append(data)
+
+    def get_text(self) -> str:
+        return html.unescape("".join(self._parts))
+
+
+def _html_body_to_text(html_content: str) -> str:
+    if not html_content:
+        return ""
+    parser = _HTMLTextExtractor()
+    parser.feed(html_content)
+    lines = [ln.strip() for ln in parser.get_text().splitlines()]
+    return "\n".join(ln for ln in lines if ln).strip()
+
+
+def _parse_eml(content: bytes) -> dict:
+    msg = email.message_from_bytes(content, policy=email.policy.default)
+    body_text, body_html = "", ""
+    attachments = []
+    parts = msg.walk() if msg.is_multipart() else [msg]
+    for part in parts:
+        if part.get_content_disposition() == "attachment":
+            name = part.get_filename()
+            if name:
+                attachments.append(name)
+            continue
+        ctype = part.get_content_type()
+        try:
+            if ctype == "text/plain" and not body_text:
+                body_text = part.get_content()
+            elif ctype == "text/html" and not body_html:
+                body_html = part.get_content()
+        except Exception:
+            continue
+    body = body_text.strip() if body_text.strip() else _html_body_to_text(body_html)
+    return {
+        "subject": str(msg.get("Subject", "") or ""),
+        "from": str(msg.get("From", "") or ""),
+        "to": str(msg.get("To", "") or ""),
+        "date": str(msg.get("Date", "") or ""),
+        "body": body,
+        "attachments": attachments,
+    }
+
+
+def _safe_attr(obj, name: str) -> str:
+    """extract_msg özelliklerine savunmacı erişim — hata olursa boş string döner."""
+    try:
+        val = getattr(obj, name, None)
+        if val is None:
+            return ""
+        if isinstance(val, bytes):
+            return val.decode("utf-8", errors="replace")
+        return str(val)
+    except Exception:
+        return ""
+
+
+def _parse_msg(content: bytes) -> dict:
+    if extract_msg is None:
+        raise HTTPException(500, "Sunucuda MSG desteği kurulu değil.")
+    with tempfile.NamedTemporaryFile(suffix=".msg") as tmp:
+        tmp.write(content)
+        tmp.flush()
+        try:
+            msg = extract_msg.openMsg(tmp.name)
+        except Exception:
+            raise HTTPException(400, "Geçersiz veya bozuk MSG dosyası.")
+        try:
+            # Gövde: önce düz metin, yoksa HTML, yoksa RTF — her biri savunmacı
+            body = _safe_attr(msg, "body").strip()
+            if not body:
+                html_body = _safe_attr(msg, "htmlBody")
+                body = _html_body_to_text(html_body)
+            if not body:
+                rtf = _safe_attr(msg, "rtfBody")
+                # RTF kontrol karakterlerini kabaca temizle
+                if rtf:
+                    body = _html_body_to_text(rtf)
+
+            attachments = []
+            try:
+                for a in (getattr(msg, "attachments", None) or []):
+                    fn = getattr(a, "longFilename", None) or getattr(a, "shortFilename", None)
+                    if fn:
+                        attachments.append(str(fn))
+            except Exception:
+                pass
+
+            return {
+                "subject": _safe_attr(msg, "subject"),
+                "from": _safe_attr(msg, "sender"),
+                "to": _safe_attr(msg, "to"),
+                "date": _safe_attr(msg, "date"),
+                "body": body,
+                "attachments": attachments,
+            }
+        finally:
+            try:
+                msg.close()
+            except Exception:
+                pass
+
+
+def _email_data_to_html(data: dict) -> str:
+    """Ayrıştırılmış e-posta verisini Story için güvenli HTML gövdesine çevirir."""
+    esc = html.escape
+    parts = [f"<h1>{esc(data['subject'] or '(No subject)')}</h1>"]
+    for label, value in (("From", data["from"]), ("To", data["to"]), ("Date", data["date"])):
+        if value:
+            parts.append(f"<div class='hdr'><b>{label}:</b> {esc(str(value))}</div>")
+    if data["attachments"]:
+        atts = ", ".join(esc(a) for a in data["attachments"])
+        parts.append(f"<div class='att'>Attachments: {atts}</div>")
+    parts.append("<hr/>")
+    body = esc(data["body"] or "(No body content)").replace("\n", "<br/>")
+    parts.append(f"<div class='body'>{body}</div>")
+    return "".join(parts)
+
+
+@app.post("/tools/email-to-pdf")
+@_pdf_job
+def email_to_pdf(email_file: UploadFile = File(...)):
+    """.eml veya .msg e-posta dosyasını okunaklı bir PDF'e dönüştürür."""
+    content = email_file.file.read()
+    if len(content) > 25 * 1024 * 1024:
+        raise HTTPException(413, "Dosya 25 MB sınırını aşıyor.")
+
+    name = (email_file.filename or "").lower()
+    is_msg = name.endswith(".msg") or content[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+    try:
+        data = _parse_msg(content) if is_msg else _parse_eml(content)
+    except HTTPException:
+        raise
+    except Exception as e:
+        log.warning(f"Email parse hatası: {type(e).__name__}")
+        raise HTTPException(400, "E-posta dosyası okunamadı veya desteklenmiyor.")
+
+    if not any([data["subject"], data["from"], data["body"]]):
+        raise HTTPException(400, "E-posta içeriği okunamadı veya boş.")
+
+    # Unicode-güvenli render — Türkçe karakterleri doğru basar, otomatik sayfalar
+    pdf_bytes = _story_pdf_bytes(_email_data_to_html(data))
+
+    stem = Path(email_file.filename).stem if email_file.filename else "email"
+    log.info("Email→PDF")
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": _attachment(f"{stem}.pdf")},
+    )
+
+
+@app.post("/tools/grayscale")
+@_pdf_job
+def grayscale_pdf(pdf: UploadFile = File(...)):
+    """PDF'i siyah-beyaza (grayscale) dönüştürür."""
+    doc = _validate_pdf(pdf.file.read())
+    result = fitz.open()
+    mat = fitz.Matrix(150 / 72, 150 / 72)
+    for page in doc:
+        pix = page.get_pixmap(matrix=mat, colorspace=fitz.csGRAY)
+        new_page = result.new_page(width=page.rect.width, height=page.rect.height)
+        new_page.insert_image(new_page.rect, pixmap=pix)
+    doc.close()
+    log.info("Grayscale")
+    return _pdf_response(result, "grayscale.pdf")
+
+
+@app.post("/tools/repair")
+@_pdf_job
+def repair_pdf(pdf: UploadFile = File(...)):
+    """Bozuk veya sorunlu PDF'i onarır ve optimize eder."""
+    content = pdf.file.read()
+    try:
+        doc = fitz.open(stream=content, filetype="pdf")
+    except Exception:
+        raise HTTPException(400, "PDF açılamadı veya çok fazla hasar görmüş.")
+    if doc.is_encrypted:
+        raise HTTPException(423, "Şifreli PDF onarılamaz. Önce şifreyi kaldırın.")
+    data = doc.tobytes(garbage=4, deflate=True, deflate_images=True,
+                       deflate_fonts=True, clean=True)
+    doc.close()
+    log.info("Repair")
+    return Response(
+        content=data,
+        media_type="application/pdf",
+        headers={"Content-Disposition": 'attachment; filename="repaired.pdf"'},
+    )
+
+
+@app.post("/tools/crop")
+@_pdf_job
+def crop_pdf(
+    pdf: UploadFile = File(...),
+    top: float    = Form(0),
+    bottom: float = Form(0),
+    left: float   = Form(0),
+    right: float  = Form(0),
+):
+    """Her sayfanın kenarlarından belirtilen mm miktarı kadar kırpar."""
+    MM_TO_PT = 2.8346
+    doc = _validate_pdf(pdf.file.read())
+    for page in doc:
+        r = page.rect
+        t_pt = top    * MM_TO_PT
+        b_pt = bottom * MM_TO_PT
+        l_pt = left   * MM_TO_PT
+        ri_pt = right * MM_TO_PT
+        new_rect = fitz.Rect(
+            r.x0 + l_pt,
+            r.y0 + t_pt,
+            r.x1 - ri_pt,
+            r.y1 - b_pt,
+        )
+        if new_rect.is_empty or new_rect.is_infinite:
+            raise HTTPException(400, "Kırpma değerleri sayfa boyutunu aşıyor.")
+        page.set_cropbox(new_rect)
+    log.info(f"Crop | T{top} B{bottom} L{left} R{right}mm")
+    return _pdf_response(doc, "cropped.pdf")
+
+
+_IMG_TARGET_DPI = 150       # ekran ve normal baskı için yeterli
+_IMG_JPEG_QUALITY = 75
+_IMG_MAX_PIXELS = 60_000_000  # daha büyük görsel belleği (2 GB) zorlar
+
+
+def _shrink_images(doc: fitz.Document) -> int:
+    """Görselleri 150 DPI'a indirip JPEG olarak yeniden kodlar; küçülen görsel sayısını döndürür.
+
+    Saydam, maskeli ve siyah-beyaz (1 bit) görsellere dokunulmaz: JPEG'e çevrilince
+    bozulur veya büyürler.
+    """
+    from PIL import Image as PILImage
+
+    # Aynı görsel birden çok yerde kullanılabilir: en büyük basıldığı boyut esas alınır.
+    drawn: dict = {}
+    for page in doc:
+        for info in page.get_image_info(xrefs=True):
+            xref = info["xref"]
+            if xref <= 0:
+                continue
+            a, b, c, d = info["transform"][:4]
+            w_pt, h_pt = math.hypot(a, b), math.hypot(c, d)
+            old_w, old_h = drawn.get(xref, (0, 0))
+            drawn[xref] = (max(old_w, w_pt), max(old_h, h_pt))
+
+    changed = 0
+    for xref, (w_pt, h_pt) in drawn.items():
+        try:
+            def key(name):
+                return doc.xref_get_key(xref, name)
+            if any(key(k)[0] != "null" for k in ("SMask", "Mask", "Decode")):
+                continue
+            if key("ImageMask")[1] == "true" or key("BitsPerComponent")[1] == "1":
+                continue
+            width, height = int(key("Width")[1]), int(key("Height")[1])
+            old_size = len(doc.xref_stream_raw(xref))
+            if width * height > _IMG_MAX_PIXELS or old_size < 20_000:
+                continue
+            pix = fitz.Pixmap(doc, xref)
+            if pix.alpha or pix.colorspace is None:
+                continue
+            gray = pix.colorspace.n == 1
+            if pix.colorspace.name not in ("DeviceGray", "DeviceRGB"):
+                pix = fitz.Pixmap(fitz.csGRAY if gray else fitz.csRGB, pix)
+            img = PILImage.frombytes("L" if gray else "RGB", (pix.width, pix.height), pix.samples)
+            scale = max(w_pt / 72 * _IMG_TARGET_DPI / width, h_pt / 72 * _IMG_TARGET_DPI / height)
+            if scale < 0.9:
+                img = img.resize((max(1, round(width * scale)), max(1, round(height * scale))),
+                                 PILImage.LANCZOS)
+            buf = io.BytesIO()
+            img.save(buf, "JPEG", quality=_IMG_JPEG_QUALITY, optimize=True)
+            if buf.tell() > old_size * 0.9:
+                continue
+            doc.update_stream(xref, buf.getvalue(), compress=False)
+            for name, value in (
+                ("Filter", "/DCTDecode"), ("DecodeParms", "null"),
+                ("Width", str(img.width)), ("Height", str(img.height)),
+                ("BitsPerComponent", "8"),
+                ("ColorSpace", "/DeviceGray" if gray else "/DeviceRGB"),
+            ):
+                doc.xref_set_key(xref, name, value)
+            changed += 1
+        except Exception as e:
+            log.warning(f"Görsel küçültülemedi: {type(e).__name__}")
+    return changed
+
+
+@app.post("/tools/compress")
+@_pdf_job
+def compress_pdf(pdf: UploadFile = File(...)):
+    """PDF dosya boyutunu küçültür. Sonuç küçülmediyse özgün dosyayı döndürür."""
+    content = pdf.file.read()
+    doc = _validate_pdf(content)
+    _shrink_images(doc)
+    log.info("Compress")
+    response = _pdf_response(doc, "compressed.pdf")
+    if len(response.body) >= len(content):
+        return Response(content=content, media_type="application/pdf",
+                        headers={"Content-Disposition": _attachment("compressed.pdf")})
+    return response
+
+
+@app.post("/tools/rotate")
+@_pdf_job
+def rotate_pdf(
+    pdf: UploadFile = File(...),
+    degrees: int = Form(90),
+    rotations: str = Form(""),
+):
+    """Sayfaları döndürür.
+
+    - rotations verilirse: sayfa-bazlı JSON {"1":90,"3":270} (1-indexed, eklenecek açı).
+    - verilmezse: tüm sayfalara `degrees` uygulanır (geriye dönük uyumlu).
+    """
+    doc = _validate_pdf(pdf.file.read())
+    per_page = None
+    if rotations.strip():
+        try:
+            per_page = {int(k): int(v) % 360 for k, v in json.loads(rotations).items()}
+        except Exception:
+            per_page = None
+
+    if per_page is not None:
+        for i, page in enumerate(doc):
+            d = per_page.get(i + 1, 0)
+            if d:
+                page.set_rotation((page.rotation + d) % 360)
+        log.info(f"Rotate | sayfa-bazlı {len(per_page)} sayfa")
+    else:
+        if degrees not in (90, 180, 270):
+            raise HTTPException(400, "Geçerli açı: 90, 180 veya 270.")
+        for page in doc:
+            page.set_rotation((page.rotation + degrees) % 360)
+        log.info(f"Rotate | {degrees}° tümü")
+    return _pdf_response(doc, "rotated.pdf")
+
+
+@app.post("/tools/pdf-to-images")
+@_pdf_job
+def pdf_to_images(
+    pdf: UploadFile = File(...),
+    fmt: str = Form("jpg"),
+    dpi: int = Form(150),
+    pages: str = Form(""),
+):
+    """Sayfaları görsel olarak dışa aktarır, ZIP döndürür.
+
+    pages verilirse (örn. '1,3,5-7') yalnızca o sayfalar; verilmezse tümü.
+    """
+    fmt   = fmt if fmt in ("jpg", "png") else "jpg"
+    dpi   = min(max(dpi, 72), 300)
+    doc   = _validate_pdf(pdf.file.read())
+    scale = dpi / 72
+    mat   = fitz.Matrix(scale, scale)
+
+    idxs = _parse_pages(pages, len(doc)) if pages.strip() else list(range(len(doc)))
+    if not idxs:
+        doc.close()
+        raise HTTPException(400, "Geçerli sayfa seçilmedi.")
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for i in idxs:
+            pix = doc[i].get_pixmap(matrix=mat, colorspace=fitz.csRGB)
+            zf.writestr(f"page_{i + 1:03d}.{fmt}", pix.tobytes(output=fmt, jpg_quality=85))
+    doc.close()
+    buf.seek(0)
+    log.info(f"PDF→Images | {fmt} {dpi}dpi")
+    return Response(
+        content=buf.read(),
+        media_type="application/zip",
+        headers={"Content-Disposition": 'attachment; filename="images.zip"'},
+    )
+
+
+@app.post("/tools/images-to-pdf")
+@_pdf_job
+def images_to_pdf(files: List[UploadFile] = File(...)):
+    """Görselleri tek PDF'e birleştirir."""
+    if not files:
+        raise HTTPException(400, "En az bir görsel gereklidir.")
+    result = fitz.open()
+    for f in files:
+        content = f.file.read()
+        try:
+            img_doc = fitz.open(stream=content, filetype=None)
+            if img_doc.is_pdf:
+                result.insert_pdf(img_doc)
+            else:
+                pdf_doc = fitz.open("pdf", img_doc.convert_to_pdf())
+                result.insert_pdf(pdf_doc)
+                pdf_doc.close()
+            img_doc.close()
+        except Exception:
+            raise HTTPException(400, f"'{f.filename}' okunamadı.")
+    log.info(f"Images→PDF | {len(files)} dosya")
+    return _pdf_response(result, "images.pdf")
+
+
+@app.post("/tools/watermark")
+@_pdf_job
+def add_watermark(
+    pdf: UploadFile = File(...),
+    text: str = Form(...),
+    opacity: float = Form(0.25),
+):
+    """PDF sayfalarına köşegen (45°) metin filigranı ekler.
+
+    insert_text yalnızca 0/90/180/270 derece kabul ettiğinden 45°'lik köşegen
+    için TextWriter + morph (rotasyon matrisi) kullanılır. Unicode font (figbo)
+    sayesinde Türkçe karakterler (İ, ş, ğ, ı) doğru render edilir.
+    """
+    if not text.strip():
+        raise HTTPException(400, "Filigran metni boş olamaz.")
+    opacity = min(max(float(opacity), 0.05), 0.8)
+    doc = _validate_pdf(pdf.file.read())
+    try:
+        font = fitz.Font("figbo")          # pymupdf-fonts — geniş Unicode kapsamı
+    except Exception:
+        font = fitz.Font("helv")           # güvenli yedek
+    for page in doc:
+        r = page.rect
+        fontsize = min(60, max(16, int(r.width / 11)))
+        text_w = font.text_length(text, fontsize=fontsize)
+        pivot = fitz.Point(r.width / 2, r.height / 2)
+        # Metni köşegen boyunca ortala
+        start = fitz.Point(max(20, r.width / 2 - text_w / 2), r.height / 2 + fontsize / 3)
+        tw = fitz.TextWriter(r, color=(0.55, 0.55, 0.55))
+        tw.append(start, text, font=font, fontsize=fontsize)
+        tw.write_text(page, morph=(pivot, fitz.Matrix(45)), opacity=opacity, overlay=True)
+    log.info("Watermark")
+    return _pdf_response(doc, "watermarked.pdf")
+
+
+@app.post("/tools/page-numbers")
+@_pdf_job
+def add_page_numbers(
+    pdf: UploadFile = File(...),
+    start_from: int = Form(1),
+):
+    """Her sayfanın altına ortalanmış sayfa numarası ekler."""
+    doc = _validate_pdf(pdf.file.read())
+    for i, page in enumerate(doc):
+        r   = page.rect
+        num = str(i + max(1, start_from))
+        w   = fitz.get_text_length(num, fontname="helv", fontsize=10)
+        page.insert_text(
+            fitz.Point(r.width / 2 - w / 2, r.height - 18),
+            num,
+            fontname="helv",
+            fontsize=10,
+            color=(0.3, 0.3, 0.3),
+            overlay=True,
+        )
+    log.info(f"PageNumbers | start={start_from}")
+    return _pdf_response(doc, "numbered.pdf")
+
+
+@app.post("/tools/protect")
+@_pdf_job
+def protect_pdf(
+    pdf: UploadFile = File(...),
+    password: str = Form(...),
+):
+    """PDF'e AES-256 şifre koruma ekler."""
+    if not password.strip():
+        raise HTTPException(400, "Şifre boş olamaz.")
+    doc  = _validate_pdf(pdf.file.read())
+    data = doc.tobytes(
+        encryption=fitz.PDF_ENCRYPT_AES_256,
+        user_pw=password,
+        owner_pw=password + "_o",
+        permissions=fitz.PDF_PERM_PRINT | fitz.PDF_PERM_COPY,
+        garbage=4, deflate=True,
+    )
+    doc.close()
+    log.info("Protect")
+    return Response(
+        content=data,
+        media_type="application/pdf",
+        headers={"Content-Disposition": 'attachment; filename="protected.pdf"'},
+    )
+
+
+@app.post("/tools/unlock")
+@_pdf_job
+def unlock_pdf(
+    pdf: UploadFile = File(...),
+    password: str = Form(""),
+):
+    """PDF kısıtlamalarını/şifresini parola sormadan kaldırır (iLovePDF tarzı).
+
+    Çoğu kilitli PDF yalnızca 'sahip (owner) parolası' ile korunur: dosya açılır
+    ama kopyalama/yazdırma/düzenleme engellidir. Bunları parola olmadan kaldırırız.
+    Yalnızca dosyayı açmak için 'kullanıcı (user) parolası' gerçekten gerekiyorsa
+    ve elimizde yoksa, o zaman kullanıcıdan parola isteriz.
+    """
+    doc = _validate_pdf(pdf.file.read(), allow_locked=True)
+
+    # Açılış parolası gerekiyorsa: önce boş, sonra (varsa) verilen parolayı dene.
+    if doc.needs_pass:
+        if not doc.authenticate(""):
+            if not (password and doc.authenticate(password)):
+                doc.close()
+                raise HTTPException(
+                    400,
+                    "Bu PDF açmak için bir parola gerektiriyor. Parolayı biliyorsanız "
+                    "isteğe bağlı alana girip tekrar deneyin.",
+                )
+
+    # Şifrelemeyi/kısıtlamaları tamamen kaldırarak yeniden kaydet.
+    out = doc.tobytes(garbage=4, deflate=True, encryption=fitz.PDF_ENCRYPT_NONE)
+    doc.close()
+    log.info("Unlock")
+    return Response(
+        content=out,
+        media_type="application/pdf",
+        headers={"Content-Disposition": 'attachment; filename="unlocked.pdf"'},
+    )
+
+
+@app.post("/tools/sign-pdf")
+@_pdf_job
+def sign_pdf(
+    pdf: UploadFile = File(...),
+    signature: UploadFile = File(...),
+    page: int = Form(-1),          # -1 = son sayfa, 0-tabanlı; 1-tabanlı da kabul
+    position: str = Form("bottom-right"),
+    scale: float = Form(0.25),     # imza genişliği / sayfa genişliği
+):
+    """Bir imza görselini (PNG/JPG) PDF'in belirtilen sayfa ve köşesine yerleştirir."""
+    doc = _validate_pdf(pdf.file.read())
+    sig_bytes = signature.file.read()
+    if len(sig_bytes) > 10 * 1024 * 1024:
+        doc.close()
+        raise HTTPException(413, "İmza görseli 10 MB sınırını aşıyor.")
+    try:
+        sig_img = fitz.open(stream=sig_bytes, filetype=None)
+        sig_pdf_bytes = sig_img.convert_to_pdf()
+        sig_img.close()
+        sig_doc = fitz.open("pdf", sig_pdf_bytes)
+        sig_rect = sig_doc[0].rect
+        sig_ratio = sig_rect.height / sig_rect.width if sig_rect.width else 0.4
+        sig_doc.close()
+    except Exception:
+        doc.close()
+        raise HTTPException(400, "Geçersiz imza görseli.")
+
+    total = len(doc)
+    if page == -1:
+        idx = total - 1
+    else:
+        idx = page - 1 if page >= 1 else page
+    if idx < 0 or idx >= total:
+        idx = total - 1
+
+    scale = min(max(float(scale), 0.05), 0.8)
+    pg = doc[idx]
+    pr = pg.rect
+    w = pr.width * scale
+    h = w * sig_ratio
+    margin = min(pr.width, pr.height) * 0.04
+    if "left" in position:
+        x0 = margin
+    elif "center" in position:
+        x0 = (pr.width - w) / 2
+    else:
+        x0 = pr.width - w - margin
+    if "top" in position:
+        y0 = margin
+    elif "middle" in position:
+        y0 = (pr.height - h) / 2
+    else:
+        y0 = pr.height - h - margin
+    pg.insert_image(fitz.Rect(x0, y0, x0 + w, y0 + h), stream=sig_bytes, overlay=True)
+    log.info(f"Sign | sayfa {idx+1} {position}")
+    return _pdf_response(doc, "signed.pdf")
+
+
+def _is_scanned(page: fitz.Page) -> bool:
+    """Sayfanın büyük bölümü, üzerinde okunabilir metin olmayan bir görsel mi?"""
+    for info in page.get_image_info():
+        area = fitz.Rect(info["bbox"]) & page.rect
+        if area.is_empty or area.get_area() < 0.4 * page.rect.get_area():
+            continue
+        if len(page.get_text("words", clip=area)) < 5:
+            return True
+    return False
+
+
+@app.post("/tools/redact-pdf")
+@_pdf_job
+def redact_pdf(
+    pdf: UploadFile = File(...),
+    terms: str = Form(...),        # virgülle ayrılmış kelimeler/ifadeler
+    case_sensitive: bool = Form(False),
+):
+    """Belirtilen metinlerin tüm geçişlerini PDF'ten kalıcı olarak karartır/siler."""
+    term_list = [t.strip() for t in terms.split(",") if t.strip()]
+    if not term_list:
+        raise HTTPException(400, "En az bir karartılacak metin girin.")
+    doc = _validate_pdf(pdf.file.read())
+    total_hits = 0
+    flags = 0 if case_sensitive else fitz.TEXT_DEHYPHENATE
+    unsearched = [pg.number + 1 for pg in doc if _is_scanned(pg)]
+    for pg in doc:
+        # Tesseract'ın görünmez metni görüntüdeki kelimeden bir harf kadar kısadır;
+        # genişletilmezse son harf açıkta kalır.
+        ocr_layer = any("GlyphLess" in f[3] for f in pg.get_fonts())
+        for term in term_list:
+            quads = pg.search_for(term, quads=True)
+            for q in quads:
+                if ocr_layer:
+                    r = q.rect
+                    q = r + (0, 0, r.width / max(len(term) - 1, 1), 0)
+                pg.add_redact_annot(q, fill=(0, 0, 0))
+                total_hits += 1
+        if total_hits:
+            # PIXELS: metin bir görselin üstündeyse (OCR'lı tarama) görüntüdeki yazı da silinir
+            pg.apply_redactions(images=fitz.PDF_REDACT_IMAGE_PIXELS)
+    if not total_hits:
+        doc.close()
+        raise HTTPException(409, "Aranan metin bulunamadı, hiçbir şey karartılmadı. "
+                                 "Taranmış PDF'lerde önce OCR PDF aracını kullanın.")
+    log.info(f"Redact | {total_hits} eşleşme | {len(term_list)} terim")
+    response = _pdf_response(doc, "redacted.pdf")
+    if unsearched:
+        # Bu sayfalarda arama yapılamadı; site kullanıcıyı uyarır.
+        response.headers["X-Unsearched-Pages"] = ",".join(map(str, unsearched))
+    return response
+
+
+@app.post("/tools/compare-pdf")
+@_pdf_job
+def compare_pdf(
+    pdf1: UploadFile = File(...),
+    pdf2: UploadFile = File(...),
+):
+    """İki PDF'i sayfa sayfa görsel olarak karşılaştırır; farkları kırmızı vurgular."""
+    import numpy as np
+
+    a = _validate_pdf(pdf1.file.read())
+    b = _validate_pdf(pdf2.file.read())
+    out = fitz.open()
+    mat = fitz.Matrix(130 / 72, 130 / 72)
+    n = max(len(a), len(b))
+
+    def _banner(page_w, msg, color):
+        pg = out.new_page(width=page_w, height=60)
+        pg.insert_text(fitz.Point(20, 36), msg, fontname="hebo", fontsize=14, color=color)
+
+    for i in range(n):
+        in_a = i < len(a)
+        in_b = i < len(b)
+        if in_a and in_b:
+            pa = a[i].get_pixmap(matrix=mat, colorspace=fitz.csRGB)
+            pb = b[i].get_pixmap(matrix=mat, colorspace=fitz.csRGB)
+            arr_a = np.frombuffer(pa.samples, dtype=np.uint8).reshape(pa.height, pa.width, 3)
+            arr_b = np.frombuffer(pb.samples, dtype=np.uint8).reshape(pb.height, pb.width, 3)
+            h = min(arr_a.shape[0], arr_b.shape[0])
+            w = min(arr_a.shape[1], arr_b.shape[1])
+            ca, cb = arr_a[:h, :w], arr_b[:h, :w]
+            diff = np.abs(ca.astype(np.int16) - cb.astype(np.int16)).sum(axis=2) > 60
+            result = cb.copy()
+            # farklı pikselleri kırmızıya boya (yarı saydam etki için karıştır)
+            result[diff] = (0.4 * cb[diff] + 0.6 * np.array([255, 60, 60])).astype(np.uint8)
+            changed = int(diff.sum())
+            png = fitz.Pixmap(fitz.csRGB, w, h, result.tobytes(), False)
+            page_pt_w = a[i].rect.width
+            pgr = out.new_page(width=page_pt_w, height=page_pt_w * h / w)
+            pgr.insert_image(pgr.rect, pixmap=png)
+            label = f"Page {i+1}: {'identical' if changed == 0 else str(changed) + ' pixels differ'}"
+            pgr.insert_text(fitz.Point(6, 16), label, fontname="hebo", fontsize=9,
+                            color=(0, 0.4, 0) if changed == 0 else (0.8, 0, 0))
+        elif in_b:
+            _banner(b[i].rect.width, f"Page {i+1}: only in second PDF (added)", (0, 0, 0.8))
+        else:
+            _banner(a[i].rect.width, f"Page {i+1}: only in first PDF (removed)", (0.8, 0, 0))
+    a.close(); b.close()
+    log.info(f"Compare | {n} sayfa")
+    return _pdf_response(out, "comparison.pdf")
+
+
+@app.post("/tools/qr")
+async def make_qr(
+    text: str = Form(...),
+    size: int = Form(10),
+):
+    """Metin/URL'den QR kod üretir, PNG döndürür."""
+    import qrcode
+    content = (text or "").strip()
+    if not content:
+        raise HTTPException(400, "QR içeriği boş olamaz.")
+    if len(content) > 2000:
+        raise HTTPException(400, "İçerik çok uzun (maks. 2000 karakter).")
+    box = min(max(int(size), 4), 20)
+    qr = qrcode.QRCode(
+        version=None,
+        error_correction=qrcode.constants.ERROR_CORRECT_M,
+        box_size=box,
+        border=4,
+    )
+    qr.add_data(content)
+    qr.make(fit=True)
+    img = qr.make_image(fill_color="black", back_color="white")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    buf.seek(0)
+    log.info(f"QR | {len(content)} karakter")
+    return Response(
+        content=buf.read(),
+        media_type="image/png",
+        headers={"Content-Disposition": 'attachment; filename="qrcode.png"'},
+    )
+
+
+@app.post("/feedback")
+async def feedback(
+    message: str = Form(...),
+    email: str = Form(""),
+    kind: str = Form("suggestion"),
+    page: str = Form(""),
+):
+    """Kullanıcı geri bildirimi/önerisi alır. Loga yazar ve
+    e-posta olarak iletir."""
+    msg = (message or "").strip()
+    if not msg:
+        raise HTTPException(400, "Mesaj boş olamaz.")
+    if len(msg) > 4000:
+        msg = msg[:4000]
+    email = (email or "").strip()[:200]
+    kind = (kind or "suggestion").strip()[:30]
+    page = (page or "").strip()[:300]
+
+    from datetime import datetime, timezone
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    # Loglarda kolay bulunması için belirgin prefix
+    log.info(f"📨 FEEDBACK | {ts} | tür={kind} | email={email or '-'} | sayfa={page} | mesaj: {msg}")
+
+    # E-posta olarak ilet — FormSubmit (SMTP/şifre gerektirmez).
+    await _forward_feedback_email(kind, email, page, msg, ts)
+
+    return {"ok": True}
+
+
+_FEEDBACK_EMAIL = "contact@pdfeveryday.com"
+
+async def _forward_feedback_email(kind, email, page, msg, ts):
+    """Geri bildirimi FormSubmit üzerinden e-posta olarak gönderir.
+    Hata olursa sessizce geçer — kullanıcının gönderimi yine başarılı sayılır."""
+    import json as _json
+    import urllib.request
+
+    payload = {
+        "_subject": f"PDF Everyday — Yeni geri bildirim ({kind})",
+        "Tür": kind,
+        "Gönderen e-posta": email or "(belirtilmedi)",
+        "Sayfa": page or "-",
+        "Zaman": ts,
+        "Mesaj": msg,
+        "_template": "table",
+    }
+
+    def _send():
+        try:
+            req = urllib.request.Request(
+                f"https://formsubmit.co/ajax/{_FEEDBACK_EMAIL}",
+                data=_json.dumps(payload).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                    # FormSubmit gerçek bir kaynak (Origin/Referer) bekler;
+                    # bunlar olmadan isteği reddeder ("open through a web server").
+                    "Origin": "https://www.pdfeveryday.com",
+                    "Referer": "https://www.pdfeveryday.com/",
+                    "User-Agent": "Mozilla/5.0 (PDF Everyday feedback)",
+                },
+                method="POST",
+            )
+            resp = urllib.request.urlopen(req, timeout=10).read().decode("utf-8", "ignore")
+            log.info(f"FormSubmit yanıtı: {resp[:200]}")
+        except Exception as e:
+            log.warning(f"FormSubmit iletimi başarısız: {e}")
+
+    try:
+        await asyncio.to_thread(_send)
+    except Exception:
+        pass
+
+
+@app.get("/healthz")
+async def healthz():
+    return {"status": "ok"}
+
+
+@app.get("/ocr-engine")
+async def ocr_engine_status():
+    """Aktif OCR motorunu bildirir — deploy doğrulaması için."""
+    return active_engine()

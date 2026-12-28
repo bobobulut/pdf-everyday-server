@@ -1,0 +1,42 @@
+# ── Stage 1: Build ───────────────────────────────────────────────
+FROM python:3.11-slim
+
+# System dependencies:
+#   tesseract-ocr*        : yedek OCR motoru + dil paketleri
+#   libgl1 / libglib2.0-0 : PyMuPDF + OpenCV (RapidOCR) runtime
+#   libsm6/libxext6/libxrender1 : OpenCV (RapidOCR) ek runtime kütüphaneleri
+#   libreoffice-*         : Office → PDF dönüşümleri (word/excel/powerpoint)
+#                           headless soffice ile; gereksiz GUI/java paketleri
+#                           hariç tutulur (imaj boyutunu sınırlamak için)
+#   fonts-dejavu/-liberation : Office belgelerinde tutarlı font render'ı
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    tesseract-ocr \
+    tesseract-ocr-tur \
+    tesseract-ocr-eng \
+    libgl1 \
+    libglib2.0-0 \
+    libsm6 \
+    libxext6 \
+    libxrender1 \
+    libreoffice-writer-nogui \
+    libreoffice-calc-nogui \
+    libreoffice-impress-nogui \
+    fonts-dejavu \
+    fonts-liberation \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Python bağımlılıklarını önbelleğe al
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Proje dosyalarını kopyala
+COPY main.py ocr_engine.py LICENSE ./
+
+EXPOSE 8000
+
+# Cloud Run $PORT değişkeni inject eder; yoksa 8000 kullan.
+# Hypercorn: HTTP/1.1 yanında h2c (şifresiz HTTP/2) de konuşur. Cloud Run'ın 32 MB
+# yükleme sınırı yalnızca HTTP/2 açıkken kalkar, 50 MB dosyalar için bu gerekli.
+CMD ["sh", "-c", "exec hypercorn main:app --bind 0.0.0.0:${PORT:-8000} --access-logfile -"]
