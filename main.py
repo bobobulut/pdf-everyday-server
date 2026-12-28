@@ -29,10 +29,10 @@ try:
     import extract_msg
 except ImportError:
     extract_msg = None
-from fastapi import FastAPI, File, Form, UploadFile, HTTPException
+from fastapi import FastAPI, File, Form, Request, UploadFile, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import (
-    Response,
+    JSONResponse, Response,
     StreamingResponse,
 )
 
@@ -1534,3 +1534,99 @@ async def healthz():
 async def ocr_engine_status():
     """Aktif OCR motorunu bildirir — deploy doğrulaması için."""
     return active_engine()
+
+
+# ── Hata mesajları ────────────────────────────────────────────────────────────
+# Mesajlar kodda Türkçe yazılır; tarayıcı dili Türkçe olmayanlara İngilizcesi gider.
+_ERRORS_EN = {
+    "Bu PDF'de gömülü görsel bulunamadı.":
+        "No embedded images were found in this PDF.",
+    "Desteklenmeyen dosya türü. Word, Excel veya PowerPoint yükleyin.":
+        "Unsupported file type. Upload a Word, Excel or PowerPoint file.",
+    "Dosya boş veya okunamadı.":
+        "The file is empty or could not be read.",
+    "E-posta dosyası okunamadı veya desteklenmiyor.":
+        "The email file could not be read or is not supported.",
+    "E-posta içeriği okunamadı veya boş.":
+        "The email is empty or could not be read.",
+    "En az 2 PDF dosyası gereklidir.":
+        "At least 2 PDF files are required.",
+    "En az bir arama kodu giriniz.":
+        "Enter at least one search term.",
+    "En az bir görsel gereklidir.":
+        "At least one image is required.",
+    "En az bir karartılacak metin girin.":
+        "Enter at least one word or phrase to redact.",
+    "En fazla 20 kod aranabilir.":
+        "You can search for up to 20 terms.",
+    "Filigran metni boş olamaz.":
+        "The watermark text cannot be empty.",
+    "Geçerli açı: 90, 180 veya 270.":
+        "Valid angles are 90, 180 or 270.",
+    "Geçerli bir sayfa aralığı giriniz.":
+        "Enter a valid page range.",
+    "Geçerli bir sayfa listesi giriniz.":
+        "Enter a valid list of pages.",
+    "Geçerli sayfa seçilmedi.":
+        "No valid page was selected.",
+    "Geçersiz aralık formatı.":
+        "Invalid range format.",
+    "Geçersiz imza görseli.":
+        "Invalid signature image.",
+    "Geçersiz veya bozuk EPUB dosyası.":
+        "Invalid or corrupted EPUB file.",
+    "Geçersiz veya bozuk MSG dosyası.":
+        "Invalid or corrupted MSG file.",
+    "Geçersiz veya bozuk PDF dosyası.":
+        "Invalid or corrupted PDF file.",
+    "Kırpma değerleri sayfa boyutunu aşıyor.":
+        "The crop values are larger than the page.",
+    "Lütfen bir .html dosyası yükleyin.":
+        "Please upload an .html file.",
+    "Mesaj boş olamaz.":
+        "The message cannot be empty.",
+    "OCR için en fazla 60 sayfa desteklenir.":
+        "OCR supports up to 60 pages.",
+    "PDF açılamadı veya çok fazla hasar görmüş.":
+        "The PDF could not be opened or is too damaged.",
+    "QR içeriği boş olamaz.":
+        "The QR content cannot be empty.",
+    "Sadece PDF dosyası yükleyebilirsiniz.":
+        "Only PDF files can be uploaded.",
+    "İçerik çok uzun (maks. 2000 karakter).":
+        "The content is too long (max. 2000 characters).",
+    "Şifre boş olamaz.":
+        "The password cannot be empty.",
+    "Bu PDF açmak için bir parola gerektiriyor. Parolayı biliyorsanız isteğe bağlı alana girip tekrar deneyin.":
+        "This PDF needs a password to open. If you know it, enter it in the optional field and try again.",
+    "Dosya 10 MB sınırını aşıyor.":
+        "The file exceeds the 10 MB limit.",
+    "Dosya 25 MB sınırını aşıyor.":
+        "The file exceeds the 25 MB limit.",
+    "Dosya 50 MB sınırını aşıyor.":
+        "The file exceeds the 50 MB limit.",
+    "Metin dosyası 10 MB sınırını aşıyor.":
+        "The text file exceeds the 10 MB limit.",
+    "İmza görseli 10 MB sınırını aşıyor.":
+        "The signature image exceeds the 10 MB limit.",
+    "Belge PDF'e dönüştürülemedi. Dosya bozuk olabilir.":
+        "The document could not be converted to PDF. It may be corrupted.",
+    "HTML dönüştürülemedi. Dosya bozuk olabilir.":
+        "The HTML could not be converted. The file may be corrupted.",
+    "OCR işlemi başarısız oldu. Dosya bozuk olabilir.":
+        "OCR failed. The file may be corrupted.",
+    "Sunucuda MSG desteği kurulu değil.":
+        "MSG files are not supported on this server.",
+    "Office dönüştürme şu an kullanılamıyor.":
+        "Office conversion is currently unavailable.",
+    "Dönüştürme zaman aşımına uğradı.":
+        "The conversion timed out.",
+}
+
+
+@app.exception_handler(HTTPException)
+async def _http_error(request: Request, exc: HTTPException):
+    detail = exc.detail
+    if not request.headers.get("accept-language", "").lower().startswith("tr"):
+        detail = _ERRORS_EN.get(detail, detail)
+    return JSONResponse({"detail": detail}, status_code=exc.status_code)
