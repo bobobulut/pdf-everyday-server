@@ -720,6 +720,24 @@ def _place(box: Optional[tuple], to_page: Optional[np.ndarray]) -> Optional[List
     return [round(float(v), 4) for v in np.clip(corners, 0, 1).ravel()]
 
 
+def _outvoted(term: str, readings: List[str]) -> bool:
+    """Aynı satırın okumalarında, terime benzeyen başka bir kod en az terim kadar çok mu çıktı?
+
+    Silik bir satır farklı işlemlerle birkaç kez okunur. "65" basılı yerde okumalardan biri "66"
+    verirse, 66 araması bunu bulmuş saymamalı: çoğunluğun okuduğu kod geçerlidir.
+    """
+    votes = sum(term in text for text in readings)
+    rivals: dict = {}
+    for text in readings:
+        if term in text or len(text) < len(term):
+            continue
+        windows = (text[i:i + len(term)] for i in range(len(text) - len(term) + 1))
+        diff, rival = min((sum(a != b for a, b in zip(w, term)), w) for w in windows)
+        if diff <= 2:
+            rivals[rival] = rivals.get(rival, 0) + 1
+    return max(rivals.values(), default=0) >= votes
+
+
 def _find_all_matches(aranan_norm: str, items: List[dict], norm: Callable[[str], str] = _normalize) -> List[dict]:
     """Sayfadaki TÜM geçişleri döndürür — her geçiş {rep, cx, cy}.
 
@@ -735,8 +753,11 @@ def _find_all_matches(aranan_norm: str, items: List[dict], norm: Callable[[str],
         cnt = norm(line).count(aranan_norm) if aranan_norm else 0
         if cnt <= 0:
             # İkinci okumalardan biri kodu görmüşse onu kullan
-            others = [*it.get("framed", ()), *it.get("alts", ())]
-            line = next((a for a in others if aranan_norm in norm(a)), "")
+            line = next((a for a in it.get("framed", ()) if aranan_norm in norm(a)), "")
+            if not line:
+                line = next((a for a in it.get("alts", ()) if aranan_norm in norm(a)), "")
+                if line and _outvoted(aranan_norm, [norm(a) for a in (it["text"], *it["alts"])]):
+                    line = ""
             cnt = 1 if line else 0
         if cnt <= 0:
             continue
