@@ -203,6 +203,9 @@ def _parse_page_order(pages_str: str, total: int) -> list:
 
 # ── OCR Arama Endpoint (SSE Akışı) ───────────────────────────────────────────
 
+_MAX_TERMS = 500
+
+
 @app.post("/ara")
 async def ara(
     pdf: UploadFile = File(...),
@@ -222,11 +225,15 @@ async def ara(
             _validate_pdf(icerik).close()
     await asyncio.to_thread(_kontrol)
 
-    kod_listesi = [k for k in (k.strip(",;，、；") for k in kodlar.split()) if k]
+    # Tek satırda terimler boşlukla ayrılır. Birden çok satır (Excel'den yapıştırılmış liste)
+    # varsa her satır tek terimdir, içindeki boşluklar kodun parçasıdır.
+    satirlar = [k for k in re.split(r"[\r\n\t]+", kodlar) if k.strip()]
+    parcalar = satirlar if len(satirlar) > 1 else kodlar.split()
+    kod_listesi = list(dict.fromkeys(k for k in (k.strip(" ,;，、；") for k in parcalar) if k))
     if not kod_listesi:
         raise HTTPException(400, "En az bir arama kodu giriniz.")
-    if len(kod_listesi) > 20:
-        raise HTTPException(400, "En fazla 20 kod aranabilir.")
+    if len(kod_listesi) > _MAX_TERMS:
+        raise HTTPException(400, f"En fazla {_MAX_TERMS} kod aranabilir.")
 
     dosya_adi = pdf.filename
     log.info(f"Arama | {len(kod_listesi)} terim")
@@ -280,6 +287,42 @@ async def ara(
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@app.post("/tools/mark-pdf")
+@_pdf_job
+def mark_pdf(
+    pdf: UploadFile = File(...),
+    marks: str = Form(...),  # JSON: [[sayfa, x1, y1, … x4, y4], …], yerler /ara yanıtındaki "yer" değerleri
+):
+    """Aramada bulunan yerleri sarı vurguyla işaretler."""
+    try:
+        places = [(int(m[0]), [float(v) for v in m[1:]]) for m in json.loads(marks)]
+        valid = 0 < len(places) <= 20000 and all(
+            page >= 1 and len(v) == 8 and all(0 <= x <= 1 for x in v) for page, v in places)
+    except (ValueError, TypeError, IndexError, KeyError):
+        valid = False
+    if not valid:
+        raise HTTPException(400, "İşaretlenecek yer bilgisi geçersiz.")
+    doc = _validate_pdf(pdf.file.read())
+    by_page = {}
+    for number, v in places:
+        by_page.setdefault(number, []).append(v)
+    for number, quads in by_page.items():
+        if number > len(doc):
+            continue
+        page = doc[number - 1]
+        w, h = page.rect.width, page.rect.height
+        for v in quads:
+            tl, tr, br, bl = (fitz.Point(x * w, y * h) * page.derotation_matrix for x, y in zip(v[::2], v[1::2]))
+            annot = page.add_highlight_annot(fitz.Quad(tl, tr, bl, br))
+            annot.set_colors(stroke=(1, 0.86, 0))
+            annot.update()
+    log.info(f"İşaretli PDF | {len(places)} yer")
+    data = doc.tobytes(garbage=1, deflate=True)
+    doc.close()
+    return Response(content=data, media_type="application/pdf",
+                    headers={"Content-Disposition": _attachment("marked.pdf")})
 
 
 # ── PDF Araçları ──────────────────────────────────────────────────────────────
@@ -2016,8 +2059,10 @@ _ERRORS_EN = {
         "At least one image is required.",
     "En az bir karartılacak metin girin.":
         "Enter at least one word or phrase to redact.",
-    "En fazla 20 kod aranabilir.":
-        "You can search for up to 20 terms.",
+    "En fazla 500 kod aranabilir.":
+        "You can search for up to 500 terms.",
+    "İşaretlenecek yer bilgisi geçersiz.":
+        "The places to mark are not valid.",
     "Filigran metni boş olamaz.":
         "The watermark text cannot be empty.",
     "Geçerli açı: 90, 180 veya 270.":

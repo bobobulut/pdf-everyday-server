@@ -86,10 +86,39 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "2")
 # ── RapidOCR (birincil motor — PP-OCR modelleri, ONNX ile hafif) ──────────────
 # onnxruntime intra-op thread'lerini 2'ye sabitle. Sayfalar
 # tek worker'da sıralı işlenir; her sayfa 2 çekirdeği tam kullanır → çakışma yok.
+class _Text(str):
+    """OCR'ın okuduğu metin ve harflerinin yeri."""
+    steps = None  # tanıyıcının her harfi gördüğü adım; bir adım, _STEP satır yüksekliği genişliğindedir
+    pos = None    # her harfin ortası, satırın soluna uzaklığı / satırın genişliği
+    box = None    # metin satırın kutusundan farklı bir yerden okunduysa o yerin kutusu
+
+
+_STEP = 8 / 48  # tanıyıcı satırı 48 piksel yüksekliğe getirir, her 8 pikselde bir karar verir
+
+
+def _set_places(text: str, width: float, height: float) -> None:
+    if getattr(text, "steps", None) is not None:
+        text.pos = [min(float(k + 0.5) * _STEP * height / max(width, 1), 1.0) for k in text.steps]
+
+
 _rapid_engine = None
 _RAPID_OK = False
 try:
     from rapidocr_onnxruntime import RapidOCR
+    from rapidocr_onnxruntime.ch_ppocr_rec.utils import CTCLabelDecode
+
+    class _DecodeWithPlaces(CTCLabelDecode):
+        """Okunan metinle birlikte her harfin görüntüdeki yerini de verir (_Text.steps)."""
+
+        def __call__(self, preds):
+            results = []
+            for ids, probs in zip(preds.argmax(axis=2), preds.max(axis=2)):
+                steps = np.flatnonzero((ids != 0) & np.r_[True, ids[1:] != ids[:-1]])
+                text = _Text("".join(self.character[i] for i in ids[steps]))
+                text.steps = steps
+                results.append((text, float(probs[steps].mean()) if len(steps) else 0.0))
+            return results
+
     try:
         _rapid_engine = RapidOCR(intra_op_num_threads=2)
     except TypeError:
@@ -97,6 +126,7 @@ try:
     # Varsayılan eşikler silik ve bulanık harfleri kutunun dışında bırakıyor
     _det_post = _rapid_engine.text_det.postprocess_op
     _det_post.thresh, _det_post.box_thresh, _det_post.unclip_ratio = 0.2, 0.35, 1.9
+    _rapid_engine.text_rec.postprocess_op.__class__ = _DecodeWithPlaces
     _RAPID_OK = True
     log.info("RapidOCR hazır (birincil motor).")
 except Exception as e:
@@ -220,14 +250,15 @@ def _skew_angle(gray: np.ndarray) -> float:
     return float(best) if sharpness(best) > 1.15 * sharpness(0) else 0.0
 
 
-def _rotate(gray: np.ndarray, angle: float) -> np.ndarray:
+def _rotate(gray: np.ndarray, angle: float) -> tuple:
+    """(döndürülmüş görüntü, eski noktaları yeni yerine taşıyan matris)"""
     h, w = gray.shape
     m = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1)
     cos, sin = abs(m[0, 0]), abs(m[0, 1])
     nw, nh = int(h * sin + w * cos), int(h * cos + w * sin)
     m[0, 2] += (nw - w) / 2
     m[1, 2] += (nh - h) / 2
-    return cv2.warpAffine(gray, m, (nw, nh), flags=cv2.INTER_CUBIC, borderValue=255)
+    return cv2.warpAffine(gray, m, (nw, nh), flags=cv2.INTER_CUBIC, borderValue=255), m
 
 
 def _remove_speckles(gray: np.ndarray) -> np.ndarray:
@@ -345,13 +376,14 @@ def _read_lines(gray: np.ndarray, boxes: List[np.ndarray]) -> tuple:
     texts = _rapid_engine.text_rec(images + [turn(images[i]) for i in odd])[0]
     for i, other in zip(odd, texts[len(crops):]):
         if float(other[1]) > float(texts[i][1]) + 0.1:
-            texts[i] = other
+            texts[i] = (str(other[0]), other[1])  # satıra göre ters okundu, harf yerleri kullanılamaz
     return texts[:len(crops)], flipped
 
 
 def _read_crop(crop: np.ndarray) -> Optional[str]:
     """Düz duran tek satırlık görüntüyü okur."""
     text, score = _rapid_engine.text_rec([cv2.cvtColor(crop, cv2.COLOR_GRAY2BGR)])[0][0]
+    _set_places(text, crop.shape[1], crop.shape[0])
     return text if text and float(score) >= 0.5 else None
 
 
@@ -402,13 +434,37 @@ def _read_framed(gray: np.ndarray, items: List[dict]) -> None:
             for crop in (clean[:, int(max(x0, 0)):], tight):
                 text = _read_crop(np.ascontiguousarray(crop)) if crop is not None else None
                 if text:
+                    text.box = (x0, min(y0, fy0), fx1, max(y1, fy1))
                     it.setdefault("framed", []).append(text)
             break
 
 
-def _straighten(gray: np.ndarray) -> np.ndarray:
-    angle = _skew_angle(gray)
-    return _remove_rules(_remove_speckles(_rotate(gray, angle) if angle else gray))
+def _straighten(gray: np.ndarray) -> tuple:
+    """(düzeltilmiş görüntü, düzeltilmiş noktaları gelen görüntüye geri taşıyan 3x3 matris)"""
+    angle, back = _skew_angle(gray), np.eye(3)
+    if angle:
+        gray, m = _rotate(gray, angle)
+        back[:2] = cv2.invertAffineTransform(m)
+    return _remove_rules(_remove_speckles(gray)), back
+
+
+def _unturn(shape: tuple, turn: int) -> np.ndarray:
+    """np.rot90(görüntü, turn) üstündeki noktaları görüntünün kendisine geri taşıyan 3x3 matris."""
+    h, w = shape[:2]
+    return np.float64({
+        0: [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+        1: [[0, -1, w], [1, 0, 0], [0, 0, 1]],
+        2: [[-1, 0, w], [0, -1, h], [0, 0, 1]],
+        3: [[0, 1, 0], [-1, 0, h], [0, 0, 1]],
+    }[turn % 4])
+
+
+def _is_near(text: str, term: str, limit: int) -> bool:
+    """Terim, metnin bir parçasından en çok limit karakter farklı mı?"""
+    # limit + 1 parçadan en az biri bozulmamış olmalı; uzak satırlar uzun hesap yapılmadan elenir
+    n = limit + 1
+    cuts = [len(term) * i // n for i in range(n + 1)]
+    return any(term[a:b] in text for a, b in zip(cuts, cuts[1:])) and _edit_distance(text, term) <= limit
 
 
 def _edit_distance(a: str, b: str) -> int:
@@ -423,7 +479,7 @@ def _edit_distance(a: str, b: str) -> int:
 
 def _reread(gray: np.ndarray, items: List[dict]) -> None:
     """Okunması zor satırları birkaç farklı işlemle yeniden okur, sonuçları "alts"a yazar."""
-    gray = _straighten(gray)
+    gray, _ = _straighten(gray)
     for turn in {it["turn"] for it in items}:
         _reread_view(np.rot90(gray, turn), [it for it in items if it["turn"] == turn])
 
@@ -461,49 +517,67 @@ def _read_items(gray: np.ndarray, boxes: List[np.ndarray], turn: int) -> List[di
     for box, (text, score) in zip(boxes, texts):
         if text and float(score) >= 0.5:
             x0, y0, x1, y1 = (float(v) for v in (*box[0], *box[2]))
+            _set_places(text, x1 - x0, y1 - y0)
             items.append({"text": text, "cx": (x0 + x1) / 2, "cy": (y0 + y1) / 2,
                           "box": (x0, y0, x1, y1), "turn": turn})
     _read_framed(gray, items)
     return items
 
 
+def _to_page(shape: tuple) -> np.ndarray:
+    """Piksel → sayfadaki yer (0 ile 1 arasında)."""
+    return np.diag([1 / shape[1], 1 / shape[0], 1.0])
+
+
 def _ocr_rapid_items(gray: np.ndarray) -> List[dict]:
     """RapidOCR ile okur. Her satır için metin, kutu ve kutunun ait olduğu dönüş (turn) döner."""
     try:
-        return [it for view in _find_lines(_straighten(gray)) for it in _read_items(*view)]
+        straight, back = _straighten(gray)
+        items = [it for view in _find_lines(straight) for it in _read_items(*view)]
+        for turn in {it["turn"] for it in items}:
+            to_page = _to_page(gray.shape) @ back @ _unturn(straight.shape, turn)
+            for it in items:
+                if it["turn"] == turn:
+                    it["to_page"] = to_page
+        return items
     except Exception as e:
         log.warning(f"RapidOCR hatası: {e}")
         return []
 
 
-def _ocr_tess(gray: np.ndarray, lang: str = "eng") -> str:
-    """Tesseract yedeği — kontrast ve keskinleştirme uygular."""
+def _ocr_tess(gray: np.ndarray, lang: str = "eng") -> List[dict]:
+    """Tesseract yedeği — kontrast ve keskinleştirme uygular, satırları kelime yerleriyle verir."""
     if not _TESSERACT_OK:
-        return ""
+        return []
     try:
         img = Image.fromarray(gray)
         img = ImageEnhance.Contrast(img).enhance(2.2)
         img = img.filter(ImageFilter.SHARPEN)
-        return pytesseract.image_to_string(
+        data = pytesseract.image_to_data(
             img, lang=lang, config="--oem 1 --psm 3", timeout=_OCR_PAGE_TIMEOUT,
+            output_type=pytesseract.Output.DICT,
         )
     except RuntimeError:
         log.warning("Sayfa OCR timeout — atlandı.")
-        return ""
+        return []
     except Exception as e:
         log.debug(f"Tesseract hatası: {e}")
-        return ""
+        return []
+    words = [
+        (x, y, x + w, y + h, text, (block, par), line)
+        for x, y, w, h, text, block, par, line in zip(*(data[k] for k in (
+            "left", "top", "width", "height", "text", "block_num", "par_num", "line_num")))
+    ]
+    return _items_from_words(words, _to_page(gray.shape))
 
 
 def _ocr_page_items(gray: np.ndarray, lang: str = "en") -> List[dict]:
-    """Birincil RapidOCR (konumlu), başarısız/yoksa Tesseract yedeği (konumsuz)."""
+    """Birincil RapidOCR (konumlu), başarısız/yoksa Tesseract yedeği."""
     if _RAPID_OK and not (_TESSERACT_OK and lang in _TESS_FIRST):
         items = _ocr_rapid_items(gray)
         if items:
             return items
-    txt = _ocr_tess(gray, TESS_LANGS.get(lang, "eng"))
-    return [{"text": ln, "cx": None, "cy": None, "box": None}
-            for ln in txt.splitlines() if ln.strip()]
+    return _ocr_tess(gray, TESS_LANGS.get(lang, "eng"))
 
 
 def _line_items_from_words(page) -> List[dict]:
@@ -518,29 +592,29 @@ def _line_items_from_words(page) -> List[dict]:
         words = page.get_text("words")  # (x0,y0,x1,y1,word,block,line,word_no)
     except Exception:
         words = []
-    lines: Dict[tuple, dict] = {}
+    m = page.rotation_matrix
+    turned = np.float64([[m.a, m.c, m.e], [m.b, m.d, m.f], [0, 0, 1]])
+    return _items_from_words(words, _to_page((page.rect.height, page.rect.width)) @ turned)
+
+
+def _items_from_words(words: list, to_page: np.ndarray) -> List[dict]:
+    """(x0, y0, x1, y1, kelime, blok, satır, …) listesini satır öğelerine çevirir."""
+    lines: Dict[tuple, list] = {}
     for w in words:
-        if len(w) < 8:
-            continue
-        x0, y0, x1, y1, word = w[0], w[1], w[2], w[3], w[4]
-        if not str(word).strip():
-            continue
-        key = (w[5], w[6])
-        d = lines.get(key)
-        if d is None:
-            lines[key] = {"words": [word], "x0": x0, "y0": y0, "x1": x1, "y1": y1}
-        else:
-            d["words"].append(word)
-            d["x0"] = min(d["x0"], x0); d["y0"] = min(d["y0"], y0)
-            d["x1"] = max(d["x1"], x1); d["y1"] = max(d["y1"], y1)
+        if str(w[4]).strip():
+            lines.setdefault((w[5], w[6]), []).append((str(w[4]), tuple(w[:4])))
     out: List[dict] = []
-    for d in lines.values():
+    for ws in lines.values():
+        x0, y0, x1, y1 = _union([box for _, box in ws])
         out.append({
-            "text": " ".join(d["words"]),
-            "cx": (d["x0"] + d["x1"]) / 2, "cy": (d["y0"] + d["y1"]) / 2,
-            "box": (d["x0"], d["y0"], d["x1"], d["y1"]),
+            "text": " ".join(word for word, _ in ws), "words": ws,
+            "cx": (x0 + x1) / 2, "cy": (y0 + y1) / 2, "box": (x0, y0, x1, y1), "to_page": to_page,
         })
     return out
+
+
+def _union(boxes: list) -> tuple:
+    return (min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes))
 
 
 def _looks_garbled(text: str) -> bool:
@@ -577,7 +651,57 @@ def text_layer_garbled(page, lang: str = "en") -> bool:
 
 # ── Token eşleştirme ──────────────────────────────────────────────────────────
 
-def _find_all_matches(aranan_norm: str, items: List[dict]) -> List[dict]:
+def _spans(term: str, line: str) -> List[tuple]:
+    """Terimin satırdaki geçişleri: [(ilk harfin sırası, son harfin sırası + 1)]."""
+    chars = [(c, i) for i, raw in enumerate(line) for c in _normalize(raw) if c.isalnum()]
+    text, wanted = "".join(c for c, _ in chars), "".join(c for c in term if c.isalnum())
+    spans, at = [], text.find(wanted) if wanted else -1
+    while at >= 0:
+        start, end = chars[at][1], chars[at + len(wanted) - 1][1] + 1
+        ok = term in _normalize(line[start:end])
+        if ok:
+            spans.append((start, end))
+        at = text.find(wanted, at + (len(wanted) if ok else 1))
+    return spans
+
+
+def _span_box(item: dict, line: str, span: Optional[tuple]) -> Optional[tuple]:
+    """Satırın bir parçasının kutusu. Harflerin yeri bilinmiyorsa satırın kutusu."""
+    box = getattr(line, "box", None) or item.get("box")
+    if not box or not span:
+        return box
+    if "words" in item:
+        boxes, at = [], 0
+        for word, (x0, y0, x1, y1) in item["words"]:
+            first, last = max(span[0] - at, 0), min(span[1] - at, len(word))
+            if first < last:
+                # Yatay kelimenin yalnızca bir bölümü aranıyorsa harf sayısıyla orantılı kısmı alınır
+                step = (x1 - x0) / len(word) if x1 - x0 > y1 - y0 else 0
+                boxes.append((x0 + first * step, y0, x1 - (len(word) - last) * step, y1))
+            at += len(word) + 1
+        return _union(boxes) if boxes else box
+    pos = getattr(line, "pos", None)
+    if not pos or len(pos) != len(line):
+        return box
+    # Sınır, komşu harfle aradaki orta noktadır; boşluk varsa en çok yarım harf boyu taşar
+    x0, y0, x1, y1 = box
+    reach = 0.45 * (y1 - y0) / max(x1 - x0, 1)
+    left, right = pos[span[0]], pos[span[1] - 1]
+    left = max(left - reach, (left + pos[span[0] - 1]) / 2 if span[0] else 0)
+    right = min(right + reach, (right + pos[span[1]]) / 2 if span[1] < len(pos) else 1)
+    return (x0 + left * (x1 - x0), y0, x0 + right * (x1 - x0), y1)
+
+
+def _place(box: Optional[tuple], to_page: Optional[np.ndarray]) -> Optional[List[float]]:
+    """Kutunun, sayfanın göründüğü haldeki dört köşesi: [x, y] × 4, sayfanın eni ve boyu 1 sayılarak."""
+    if not box or to_page is None:
+        return None
+    x0, y0, x1, y1 = box
+    corners = (to_page @ np.float64([[x0, x1, x1, x0], [y0, y0, y1, y1], [1, 1, 1, 1]]))[:2].T
+    return [round(float(v), 4) for v in np.clip(corners, 0, 1).ravel()]
+
+
+def _find_all_matches(aranan_norm: str, items: List[dict], norm: Callable[[str], str] = _normalize) -> List[dict]:
     """Sayfadaki TÜM geçişleri döndürür — her geçiş {rep, cx, cy}.
 
     Sayım satır bazında, normalize edilmiş metinde örtüşmeyen (non-overlapping)
@@ -589,22 +713,24 @@ def _find_all_matches(aranan_norm: str, items: List[dict]) -> List[dict]:
         line = it.get("text", "")
         if not line.strip():
             continue
-        cnt = _normalize(line).count(aranan_norm) if aranan_norm else 0
+        cnt = norm(line).count(aranan_norm) if aranan_norm else 0
         if cnt <= 0:
             # İkinci okumalardan biri kodu görmüşse onu kullan
             others = [*it.get("framed", ()), *it.get("alts", ())]
-            line = next((a for a in others if aranan_norm in _normalize(a)), "")
+            line = next((a for a in others if aranan_norm in norm(a)), "")
             cnt = 1 if line else 0
         if cnt <= 0:
             continue
         # Kodu içeren temiz token'ları temsilci olarak topla
         rep_tokens = [tok for tok in line.split()
-                      if len(tok) >= 3 and aranan_norm in _normalize(tok)]
+                      if len(tok) >= 3 and aranan_norm in norm(tok)]
+        spans = _spans(aranan_norm, line)
         for i in range(cnt):
             found.append({
                 "rep": rep_tokens[i] if i < len(rep_tokens) else line.strip()[:80],
                 "cx": it.get("cx"), "cy": it.get("cy"), "box": it.get("box"), "line": id(it),
                 "turn": it.get("turn"),
+                "place": _place(_span_box(it, line, spans[i] if i < len(spans) else None), it.get("to_page")),
             })
     return found
 
@@ -629,7 +755,7 @@ def _next_item(item: dict, items: List[dict], below: bool) -> Optional[dict]:
     return best
 
 
-def _find_split_matches(kod: str, items: List[dict]) -> List[dict]:
+def _find_split_matches(kod: str, items: List[dict], norm: Callable[[str], str] = _normalize) -> List[dict]:
     """Parçaları ayrı sütunda ya da alt alta yazılmış kodları bulur (ABCU | 1234567).
 
     Yalnızca harf-rakam sınırından ya da son rakamdan bölünmüş kodlara bakılır; ilgisiz iki hücre birleşip
@@ -643,28 +769,29 @@ def _find_split_matches(kod: str, items: List[dict]) -> List[dict]:
 
     def add(a, b, rep):
         box = (min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))
-        found.append({"rep": rep[:80], "cx": (box[0] + box[2]) / 2, "cy": (box[1] + box[3]) / 2, "box": box, "turn": turn})
+        found.append({"rep": rep[:80], "cx": (box[0] + box[2]) / 2, "cy": (box[1] + box[3]) / 2, "box": box,
+                      "turn": turn, "place": _place(box, it.get("to_page"))})
 
     for it in items:
         turn = it.get("turn")
         words = it.get("text", "").split()
         if not it.get("box") or not words:
             continue
-        if _normalize(it["text"]).endswith(letters + digits[:-1]):
+        if norm(it["text"]).endswith(letters + digits[:-1]):
             # Son rakam ayrı yazılmış: "ABCU 123456 [7]"
             other = _next_item(it, items, below=False)
             close = other and other["box"][0] - it["box"][2] < 1.5 * (it["box"][3] - it["box"][1])
             if close and other["text"].strip(" []()|") == digits[-1]:
                 add(it["box"], other["box"], f"{it['text'].strip()} {digits[-1]}")
             continue
-        if _normalize(words[-1]).strip(".:-") != letters:
+        if norm(words[-1]).strip(".:-") != letters:
             continue
         for below in (False, True):
             other = _next_item(it, items, below)
             if other is None:
                 continue
             texts = [other["text"], *other.get("framed", ()), *other.get("alts", ())]
-            text = next((t for t in texts if _normalize(t).startswith(digits)
+            text = next((t for t in texts if norm(t).startswith(digits)
                          and sum(c.isdigit() for c in t[:len(digits) + 2]) > len(digits) / 2), None)
             if text is None:
                 continue
@@ -698,15 +825,21 @@ def _boxes_overlap(a, b) -> bool:
 
 def _reread_near_misses(pdf_bytes: bytes, page_idx: int, items: List[dict], terms: List[str]) -> None:
     """Aranan koda bir iki karakter uzak satırları daha dikkatli okur (yalnızca OCR sayfaları)."""
-    near = []
+    near, seen = [], set()
     texts = [_normalize(it["text"]) for it in items]
+    everything = "\n".join(texts)
+    # Doğru okunan kodlar aradan çıkarılır; listedeki benzer kodlar yüzünden yeniden okunmasınlar
+    known = sorted((t for t in set(terms) if len(t) >= 5 and t in everything), key=len, reverse=True)
+    for term in known:
+        texts = [text.replace(term, "\n") for text in texts]
     for term in terms:
-        if len(term) < 5 or any(term in text for text in texts):
+        if len(term) < 5 or term in everything:
             continue
         limit = 1 if len(term) < 7 else 2
         for it, text in zip(items, texts):
-            if "turn" in it and "alts" not in it and it not in near and _edit_distance(text, term) <= limit:
+            if "turn" in it and "alts" not in it and id(it) not in seen and _is_near(text, term, limit):
                 near.append(it)
+                seen.add(id(it))
     if not near:
         return
     try:
@@ -783,12 +916,19 @@ def _process_page(
     # Eşleşme kontrolü — her kodun TÜM geçişlerini topla, AYNI satırdaki çift
     # tespitleri (RapidOCR'ın üst üste binen kutuları) konuma göre ayıkla.
     matches = []
+    read: Dict[str, str] = {}
+
+    def norm(text: str) -> str:
+        if text not in read:
+            read[text] = _normalize(text)
+        return read[text]
+
     for kod in aranan_kodlar:
         norm_kod = norm_terms.get(kod, "")
         if not norm_kod:
             continue
         kept = []
-        for o in _find_all_matches(norm_kod, items) + _find_split_matches(kod, items):
+        for o in _find_all_matches(norm_kod, items, norm) + _find_split_matches(kod, items, norm):
             box = o.get("box")
             # Aynı sayfada bu koda ait önceki bir geçişle kutusu örtüşüyorsa (aynı yer)
             # atla → çift/iç içe kutu sayımı önlenir; farklı yerdeki gerçek tekrarlar korunur.
@@ -797,7 +937,7 @@ def _process_page(
                                        if k["turn"] == o["turn"] and ("line" not in o or k.get("line") != o["line"])):
                 continue
             kept.append(o)
-            matches.append((kod, o["rep"]))
+            matches.append((kod, o["rep"], o["place"]))
 
     return page_num, items, matches
 
@@ -819,7 +959,7 @@ def pdf_ara(
 
     Returns:
         {"toplam_sayfa": int, "ocr_aktif": bool,
-         "sonuclar": {"KOD": [{"sayfa": N, "bulunan": str}]}}
+         "sonuclar": {"KOD": [{"sayfa": N, "bulunan": str, "yer": [x, y] × 4 ya da None}]}}
     """
     lang = lang if lang in TESS_LANGS else "en"
     with FITZ_LOCK:
@@ -860,8 +1000,8 @@ def pdf_ara(
                 progress_done += 1
 
                 # Her geçişi ayrı kaydet — aynı sayfada birden fazla geçiş olabilir
-                for kod, bulunan in matches:
-                    sonuclar[kod].append({"sayfa": page_num, "bulunan": bulunan})
+                for kod, bulunan, yer in matches:
+                    sonuclar[kod].append({"sayfa": page_num, "bulunan": bulunan, "yer": yer})
                     if found_cb:
                         found_cb(kod, bulunan, page_num)
 
