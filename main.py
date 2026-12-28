@@ -102,7 +102,15 @@ def _pdf_job(fn):
     @functools.wraps(fn)
     def run(*args, **kwargs):
         with FITZ_LOCK:
-            return fn(*args, **kwargs)
+            try:
+                return fn(*args, **kwargs)
+            except HTTPException:
+                raise
+            except Exception:
+                # Yakalanmayan hata CORS başlığı olmadan 500 döner ve kullanıcı bunu
+                # "bağlantı hatası" sanır; onun yerine dosyanın sorunlu olduğunu söyle.
+                log.exception(f"{fn.__name__} başarısız")
+                raise HTTPException(422, "Dosya işlenemedi, bozuk olabilir.")
     return run
 
 
@@ -373,6 +381,18 @@ def organize_pdf(
     return _pdf_response(result, "organized.pdf")
 
 
+def _is_ocr_layer(doc: fitz.Document) -> bool:
+    """Metnin neredeyse tamamı, OCR'ın taramanın altına yazdığı görünmez katman mı?"""
+    hidden = visible = 0
+    for page in doc:
+        for span in page.get_texttrace():
+            if span["type"] == 3:
+                hidden += len(span["chars"])
+            else:
+                visible += len(span["chars"])
+    return hidden > visible * 20
+
+
 @app.post("/tools/pdf-to-word")
 @_pdf_job
 def pdf_to_word(pdf: UploadFile = File(...)):
@@ -380,6 +400,7 @@ def pdf_to_word(pdf: UploadFile = File(...)):
     from pdf2docx import Converter
     content = pdf.file.read()
     doc = _validate_pdf(content)
+    ocr = 2 if _is_ocr_layer(doc) else 0  # pdf2docx görünmez metni yalnızca 2'de okur
     doc.close()
     with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp_in:
         tmp_in.write(content)
@@ -387,7 +408,7 @@ def pdf_to_word(pdf: UploadFile = File(...)):
     tmp_out_path = tmp_in_path.replace(".pdf", ".docx")
     try:
         cv = Converter(tmp_in_path)
-        cv.convert(tmp_out_path, start=0, end=None)
+        cv.convert(tmp_out_path, start=0, end=None, ocr=ocr)
         cv.close()
         with open(tmp_out_path, "rb") as f:
             docx_data = f.read()
@@ -649,15 +670,30 @@ def html_file_to_pdf(file: UploadFile = File(...), lang: str = Form("en")):
         media = fitz.paper_rect("a4")
         where = media + (36, 36, -36, -36)
         more, guard = 1, 0
+        links = []  # (sayfa, konum, adres)
+
+        def collect_link(pos):
+            if pos.open_close & 1 and re.match(r"(https?|mailto):", pos.href or "", re.I):
+                link = (guard, tuple(pos.rect), pos.href)
+                if link not in links:
+                    links.append(link)
+
         while more and guard < 5000:
             dev = writer.begin_page(media)
             more, _ = story.place(where)
+            story.element_positions(collect_link)
             story.draw(dev)
             writer.end_page()
             guard += 1
         writer.close()
         buf.seek(0)
         pdf_bytes = buf.read()
+        if links:  # Story bağlantıları yalnızca mavi yazar; tıklanabilir hâle getir
+            doc = fitz.open("pdf", pdf_bytes)
+            for number, rect, uri in links:
+                doc[number].insert_link({"kind": fitz.LINK_URI, "from": fitz.Rect(rect), "uri": uri})
+            pdf_bytes = doc.tobytes(garbage=3, deflate=True)
+            doc.close()
     except Exception:
         raise HTTPException(422, "HTML dönüştürülemedi. Dosya bozuk olabilir.")
     stem = Path(file.filename).stem if file.filename else "webpage"
@@ -677,11 +713,14 @@ def epub_to_pdf(epub: UploadFile = File(...)):
     if len(content) > 50 * 1024 * 1024:
         raise HTTPException(413, "Dosya 50 MB sınırını aşıyor.")
     try:
+        # fitz türü içerikten de tanır; PDF ya da Word dosyasını EPUB diye kabul etme
         src = fitz.open(stream=content, filetype="epub")
+        if not (src.metadata.get("format") or "").startswith("EPUB"):
+            raise ValueError("EPUB değil")
+        pdf_bytes = src.convert_to_pdf()
+        src.close()
     except Exception:
         raise HTTPException(400, "Geçersiz veya bozuk EPUB dosyası.")
-    pdf_bytes = src.convert_to_pdf()
-    src.close()
     result = fitz.open("pdf", pdf_bytes)
     stem = Path(epub.filename).stem if epub.filename else "ebook"
     log.info(f"EPUB→PDF | {len(result)} sayfa")
@@ -978,8 +1017,21 @@ def repair_pdf(pdf: UploadFile = File(...)):
         raise HTTPException(400, "PDF açılamadı veya çok fazla hasar görmüş.")
     if doc.is_encrypted:
         raise HTTPException(423, "Şifreli PDF onarılamaz. Önce şifreyi kaldırın.")
-    data = doc.tobytes(garbage=4, deflate=True, deflate_images=True,
-                       deflate_fonts=True, clean=True)
+    try:
+        data = doc.tobytes(garbage=4, deflate=True, deflate_images=True,
+                           deflate_fonts=True, clean=True)
+    except Exception:
+        # Dosyanın bir kısmı yoksa bütünü kaydedilemez; açılabilen sayfaları kurtar
+        saved = fitz.open()
+        for i in range(len(doc)):
+            try:
+                saved.insert_pdf(doc, from_page=i, to_page=i)
+            except Exception:
+                continue
+        if not len(saved):
+            raise HTTPException(400, "PDF açılamadı veya çok fazla hasar görmüş.")
+        data = saved.tobytes(garbage=3, deflate=True)
+        saved.close()
     doc.close()
     log.info("Repair")
     return Response(
@@ -1015,7 +1067,8 @@ def crop_pdf(
         )
         if new_rect.is_empty or new_rect.is_infinite:
             raise HTTPException(400, "Kırpma değerleri sayfa boyutunu aşıyor.")
-        page.set_cropbox(new_rect)
+        # Kutu, döndürülmemiş sayfaya ve varsa önceki kırpmaya göre verilir
+        page.set_cropbox(new_rect * page.derotation_matrix + fitz.Rect(page.cropbox.tl, page.cropbox.tl))
     log.info(f"Crop | T{top} B{bottom} L{left} R{right}mm")
     return _pdf_response(doc, "cropped.pdf")
 
@@ -1208,8 +1261,8 @@ def add_watermark(
 ):
     """PDF sayfalarına köşegen (45°) metin filigranı ekler.
 
-    insert_text yalnızca 0/90/180/270 derece kabul ettiğinden 45°'lik köşegen
-    için TextWriter + morph (rotasyon matrisi) kullanılır. Unicode font (figbo)
+    insert_text'in rotate değeri yalnızca 0/90/180/270 olabildiğinden 45°'lik köşegen
+    için morph (rotasyon matrisi) kullanılır. Unicode font (figbo)
     sayesinde Türkçe karakterler (İ, ş, ğ, ı) doğru render edilir.
     """
     if not text.strip():
@@ -1221,15 +1274,17 @@ def add_watermark(
     except Exception:
         font = fitz.Font("helv")           # güvenli yedek
     for page in doc:
-        r = page.rect
-        fontsize = min(60, max(16, int(r.width / 11)))
+        page.wrap_contents()  # bazı dosyalar koordinat sistemini ters çevrilmiş bırakır
+        r = page.rect * page.derotation_matrix  # döndürülmemiş sayfa; yazı buna göre konur
+        fontsize = min(60, max(16, int(page.rect.width / 11)))
         text_w = font.text_length(text, fontsize=fontsize)
         pivot = fitz.Point(r.width / 2, r.height / 2)
         # Metni köşegen boyunca ortala
         start = fitz.Point(max(20, r.width / 2 - text_w / 2), r.height / 2 + fontsize / 3)
-        tw = fitz.TextWriter(r, color=(0.55, 0.55, 0.55))
-        tw.append(start, text, font=font, fontsize=fontsize)
-        tw.write_text(page, morph=(pivot, fitz.Matrix(45)), opacity=opacity, overlay=True)
+        page.insert_font(fontname="wmark", fontbuffer=font.buffer)
+        page.insert_text(start, text, fontname="wmark", fontsize=fontsize,
+                         color=(0.55, 0.55, 0.55), fill_opacity=opacity, overlay=True,
+                         morph=(pivot, fitz.Matrix(45 + page.rotation)))
     log.info("Watermark")
     return _pdf_response(doc, "watermarked.pdf")
 
@@ -1243,12 +1298,14 @@ def add_page_numbers(
     """Her sayfanın altına ortalanmış sayfa numarası ekler."""
     doc = _validate_pdf(pdf.file.read())
     for i, page in enumerate(doc):
+        page.wrap_contents()  # bazı dosyalar koordinat sistemini ters çevrilmiş bırakır
         r   = page.rect
         num = str(i + max(1, start_from))
         w   = fitz.get_text_length(num, fontname="helv", fontsize=10)
         page.insert_text(
-            fitz.Point(r.width / 2 - w / 2, r.height - 18),
+            fitz.Point(r.width / 2 - w / 2, r.height - 18) * page.derotation_matrix,
             num,
+            rotate=page.rotation,
             fontname="helv",
             fontsize=10,
             color=(0.3, 0.3, 0.3),
@@ -1358,6 +1415,7 @@ def sign_pdf(
 
     scale = min(max(float(scale), 0.05), 0.8)
     pg = doc[idx]
+    pg.wrap_contents()  # bazı dosyalar koordinat sistemini ters çevrilmiş bırakır
     pr = pg.rect
     w = pr.width * scale
     h = w * sig_ratio
@@ -1370,11 +1428,15 @@ def sign_pdf(
         x0 = pr.width - w - margin
     if "top" in position:
         y0 = margin
-    elif "middle" in position:
+    elif position == "center":
         y0 = (pr.height - h) / 2
     else:
         y0 = pr.height - h - margin
-    pg.insert_image(fitz.Rect(x0, y0, x0 + w, y0 + h), stream=sig_bytes, overlay=True)
+    # insert_image kırpılmış ve döndürülmüş sayfada yanlış yere koyuyor; önce düz çevir
+    rotation, area = pg.rotation, fitz.Rect(x0, y0, x0 + w, y0 + h) * pg.derotation_matrix
+    pg.set_rotation(0)
+    pg.insert_image(area, stream=sig_bytes, rotate=rotation, overlay=True)
+    pg.set_rotation(rotation)
     log.info(f"Sign | sayfa {idx+1} {position}")
     return _pdf_response(doc, "signed.pdf")
 
@@ -1390,6 +1452,28 @@ def _is_scanned(page: fitz.Page) -> bool:
     return False
 
 
+def _find_quads(page: fitz.Page, term: str, case_sensitive: bool) -> list:
+    """Terimin sayfadaki yerleri. search_for harf büyüklüğüne bakmaz; istenirse burada elenir.
+
+    Yalnızca harf büyüklüğü farklı olduğu kesin olan eşleşme atılır. Emin olunamayan
+    eşleşme listede kalır, çünkü gizli bir metni açıkta bırakmak daha kötüdür.
+    """
+    quads = page.search_for(term, quads=True)
+    if not case_sensitive or not quads:
+        return quads
+    chars = [c for block in page.get_text("rawdict")["blocks"] for line in block.get("lines", [])
+             for span in line["spans"] for c in span["chars"]]
+    wanted = "".join(term.split())
+
+    def only_case_differs(quad):
+        found = "".join(c["c"] for c in chars
+                        if (fitz.Rect(c["bbox"]).tl + fitz.Rect(c["bbox"]).br) / 2 in quad.rect)
+        found = "".join(found.split())
+        return found not in wanted and found.casefold() in wanted.casefold()
+
+    return [q for q in quads if not only_case_differs(q)]
+
+
 @app.post("/tools/redact-pdf")
 @_pdf_job
 def redact_pdf(
@@ -1403,7 +1487,6 @@ def redact_pdf(
         raise HTTPException(400, "En az bir karartılacak metin girin.")
     doc = _validate_pdf(pdf.file.read())
     total_hits = 0
-    flags = 0 if case_sensitive else fitz.TEXT_DEHYPHENATE
     unsearched = [pg.number + 1 for pg in doc if _is_scanned(pg)]
     for pg in doc:
         # Tesseract'ın görünmez metni görüntüdeki kelimeden bir harf kadar kısadır;
@@ -1412,7 +1495,7 @@ def redact_pdf(
         # Çince/Japonca/Korece katmanda harf yerleri yaklaşıktır; iki yandan pay bırakılır
         cjk_layer = not ocr_layer and any(t["type"] == 3 for t in pg.get_texttrace())
         for term in term_list:
-            quads = pg.search_for(term, quads=True)
+            quads = _find_quads(pg, term, case_sensitive)
             for q in quads:
                 if ocr_layer:
                     r = q.rect
@@ -1690,6 +1773,8 @@ _ERRORS_EN = {
         "MSG files are not supported on this server.",
     "Office dönüştürme şu an kullanılamıyor.":
         "Office conversion is currently unavailable.",
+    "Dosya işlenemedi, bozuk olabilir.":
+        "The file could not be processed. It may be corrupted.",
     "Dönüştürme zaman aşımına uğradı.":
         "The conversion timed out.",
 }
