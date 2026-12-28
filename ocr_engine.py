@@ -18,6 +18,7 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Dict, Callable, Optional
 
+import cv2
 import fitz  # PyMuPDF
 import numpy as np
 
@@ -69,6 +70,9 @@ try:
         _rapid_engine = RapidOCR(intra_op_num_threads=2)
     except TypeError:
         _rapid_engine = RapidOCR()  # eski sürüm: parametre desteklemiyor
+    # Varsayılan eşikler silik ve bulanık harfleri kutunun dışında bırakıyor
+    _det_post = _rapid_engine.text_det.postprocess_op
+    _det_post.thresh, _det_post.box_thresh, _det_post.unclip_ratio = 0.2, 0.35, 1.9
     _RAPID_OK = True
     log.info("RapidOCR hazır (birincil motor).")
 except Exception as e:
@@ -151,50 +155,213 @@ def _normalize(text: str, fold: bool = True) -> str:
 
 # ── Görüntü işleme ────────────────────────────────────────────────────────────
 
-def _render_page(page, scale: float = 2.0) -> np.ndarray:
-    """
-    RapidOCR için RGB render. 2.0x ≈ 144 DPI — yerel Apple Vision da 2x kullanıyor
-    ve PP-OCR modeli görüntüyü kendi içinde ölçekler/normalize eder.
-    """
-    mat = fitz.Matrix(scale, scale)
-    pix = page.get_pixmap(matrix=mat, colorspace=fitz.csRGB)
-    return np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+# Uzun kenar sınırları (piksel). Yazının yeri küçük görüntüde aranır: bellek ve sürenin
+# çoğu oraya gider. Satırlar büyük görüntüden kesilip okunur, küçük harfler net kalır.
+_RENDER_SIDE = 2600
+_RENDER_SIDE_MIN = 1700
+_DETECT_SIDE = 1500
+# Bir sayfada en çok bu kadar satır ikinci kez okunur
+_MAX_REREAD = 40
 
 
-def _ocr_rapid_items(img_rgb: np.ndarray) -> List[dict]:
-    """RapidOCR ile tanıma. Her satır için metin + kutu MERKEZİ (cx, cy) döndürür.
-    Merkez, aynı konumdaki çift tespitleri (PP-OCR'ın bazen ürettiği üst üste binen
-    kutular) ayıklamak için kullanılır."""
+def _render_page(page) -> np.ndarray:
+    """OCR için gri tonlu render; taramanın kendi çözünürlüğü yetiyorsa büyütmez."""
+    long_side = max(page.rect.width, page.rect.height, 1)
+    native = max((max(im["width"], im["height"]) for im in page.get_image_info()), default=0)
+    side = min(max(native, _RENDER_SIDE_MIN), _RENDER_SIDE)
+    scale = side / long_side
+    pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), colorspace=fitz.csGRAY)
+    return np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width)
+
+
+def _shrink(img: np.ndarray, side: int) -> np.ndarray:
+    ratio = side / max(img.shape[:2])
+    return cv2.resize(img, None, fx=ratio, fy=ratio, interpolation=cv2.INTER_AREA) if ratio < 1 else img
+
+
+def _skew_angle(gray: np.ndarray) -> float:
+    """Sayfanın eğikliği (derece): satırların en keskin ayrıldığı açı."""
+    small = _shrink(gray, 800)
+    ink = 255 - small
+    ink = cv2.subtract(ink, cv2.blur(ink, (31, 31)))  # leke ve zemin tonu etkilemesin
+    h, w = ink.shape
+
+    def sharpness(angle):
+        m = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1)
+        rows = cv2.warpAffine(ink, m, (w, h)).sum(axis=1, dtype=np.float64)
+        return float(((rows[1:] - rows[:-1]) ** 2).sum())
+
+    best = max(np.arange(-12, 12.1, 1.0), key=sharpness)
+    best = max(np.arange(best - 0.8, best + 0.81, 0.2), key=sharpness)
+    return float(best) if sharpness(best) > 1.15 * sharpness(0) else 0.0
+
+
+def _rotate(gray: np.ndarray, angle: float) -> np.ndarray:
+    h, w = gray.shape
+    m = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1)
+    cos, sin = abs(m[0, 0]), abs(m[0, 1])
+    nw, nh = int(h * sin + w * cos), int(h * cos + w * sin)
+    m[0, 2] += (nw - w) / 2
+    m[1, 2] += (nh - h) / 2
+    return cv2.warpAffine(gray, m, (nw, nh), flags=cv2.INTER_CUBIC, borderValue=255)
+
+
+def _remove_speckles(gray: np.ndarray) -> np.ndarray:
+    """Sayfanın her yanına dağılmış benekleri siler; temiz sayfaya dokunmaz."""
+    h, w = gray.shape
+    ink = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 31, 25)
+    count, labels, stats, centers = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    small = stats[:, cv2.CC_STAT_AREA] <= (max(h, w) / 600) ** 2
+    small[0] = False
+    # Nokta vuruşlu yazının noktaları da küçüktür, ama yalnızca satırlarda bulunur
+    cells = (centers[small] * (32 / w, 32 / h)).astype(int)
+    if len(np.unique(cells[:, 0] * 32 + cells[:, 1])) < 0.7 * 32 * 32:
+        return gray
+    mask = cv2.dilate(small[labels].astype(np.uint8), np.ones((3, 3), np.uint8))
+    return np.where(mask > 0, np.uint8(np.median(gray)), gray)
+
+
+def _remove_rules(gray: np.ndarray) -> np.ndarray:
+    """Tablo çizgilerini siler. Çizgi, metin bulucunun satırı parçalara bölmesine yol açar."""
+    h, w = gray.shape
+    ink = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 31, 12)
+    length, thick = max(h, w) // 20, max(h, w) // 250
+    rules = np.zeros_like(ink)
+    for size, grow in (((length, 1), (1, 3)), ((1, length), (3, 1))):
+        lines = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones(size[::-1], np.uint8))
+        # Kalın alanlar (siyah şerit, fotoğraf) çizgi değildir
+        solid = cv2.morphologyEx(lines, cv2.MORPH_OPEN, np.ones((thick, thick), np.uint8))
+        lines[solid > 0] = 0
+        rules |= cv2.dilate(lines, np.ones(grow[::-1], np.uint8))
+    if not rules.any():
+        return gray
+    # Çizginin yerine, hemen yanındaki zemin gelir; üstünden geçen harf gövdesi korunur
+    paper = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, np.ones((2 * thick + 1, 2 * thick + 1), np.uint8))
+    return np.where(rules > 0, paper, gray)
+
+
+def _merge_fragments(boxes: np.ndarray) -> List[np.ndarray]:
+    """Aynı satırda yan yana duran parçaları tek kutuda toplar.
+
+    Metin bulucu bir kodu ortasından bölebilir ("92.815" + "159.01"), aradaki bir iki
+    harfi atlayabilir. Parçalar ayrı ayrı okunursa kod bulunamaz. Sütunların arası
+    genellikle bir harf yüksekliğinden geniştir, birleşmez.
+    """
+    rects = sorted([*b.min(axis=0), *b.max(axis=0)] for b in boxes)
+    lines: List[list] = []
+    for r in rects:
+        size = r[3] - r[1]
+        for ln in lines:
+            ln_size = ln[3] - ln[1]
+            overlap = min(ln[3], r[3]) - max(ln[1], r[1])
+            gap = r[0] - ln[2]
+            similar = max(size, ln_size) < 2.5 * min(size, ln_size)
+            if similar and overlap > 0.7 * min(size, ln_size) and gap < 0.9 * max(size, ln_size):
+                ln[:] = [min(ln[0], r[0]), min(ln[1], r[1]), max(ln[2], r[2]), max(ln[3], r[3])]
+                break
+        else:
+            lines.append(list(r))
+    return [np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], np.float32) for x0, y0, x1, y1 in lines]
+
+
+def _detect(gray: np.ndarray) -> np.ndarray:
+    small = _shrink(gray, _DETECT_SIDE)
+    boxes, _ = _rapid_engine.text_det(cv2.cvtColor(small, cv2.COLOR_GRAY2BGR))
+    if boxes is None or not len(boxes):
+        return np.empty((0, 4, 2), np.float32)
+    return boxes * np.float32(gray.shape[1] / small.shape[1])
+
+
+def _find_lines(gray: np.ndarray) -> tuple:
+    """Metin satırlarını bulur: (dik duran görüntü, kutular, sayfa yan mıydı)."""
+    boxes = _detect(gray)
+    sides = np.ptp(boxes, axis=1)
+    tall, wide = sides[:, 1] > 1.5 * sides[:, 0], sides[:, 0] > 1.5 * sides[:, 1]
+    sideways = bool(np.count_nonzero(tall) > np.count_nonzero(wide))
+    if sideways:
+        # Yan taranmış sayfa: çevrilince satırlar daha eksiksiz bulunur. Ters durursa
+        # satır okunurken düzeltilir.
+        gray = np.ascontiguousarray(np.rot90(gray))
+        boxes = _detect(gray)
+    return gray, _merge_fragments(boxes), sideways
+
+
+def _read_lines(gray: np.ndarray, boxes: List[np.ndarray]) -> List[tuple]:
+    """Kutulardaki satırları okur: [(metin, güven)]."""
+    if not boxes:
+        return []
+    crops = _rapid_engine.get_crop_img_list(cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR), boxes)
+    crops, _, _ = _rapid_engine.text_cls(crops)
+    return _rapid_engine.text_rec(crops)[0]
+
+
+def _straighten(gray: np.ndarray) -> np.ndarray:
+    angle = _skew_angle(gray)
+    return _remove_rules(_remove_speckles(_rotate(gray, angle) if angle else gray))
+
+
+def _edit_distance(a: str, b: str) -> int:
+    """b'nin, a'nın içindeki en benzer parçaya uzaklığı (ekleme, silme, değiştirme)."""
+    row = [0] * (len(a) + 1)
+    for i, cb in enumerate(b, 1):
+        prev, row[0] = row[0], i
+        for j, ca in enumerate(a, 1):
+            prev, row[j] = row[j], min(row[j] + 1, row[j - 1] + 1, prev + (ca != cb))
+    return min(row)
+
+
+def _reread(gray: np.ndarray, items: List[dict]) -> None:
+    """Okunması zor satırları birkaç farklı işlemle yeniden okur, sonuçları "alts"a yazar."""
+    gray = _straighten(gray)
+    if items[0]["sideways"]:
+        gray = np.rot90(gray)
+    h, w = gray.shape
+    for it in items:
+        x0, y0, x1, y1 = it["box"]
+        size = min(x1 - x0, y1 - y0)
+        pad = 0.1 * size
+        x0, y0, x1, y1 = max(x0 - pad, 0), max(y0 - pad, 0), min(x1 + pad, w - 1), min(y1 + pad, h - 1)
+        crop = gray[int(y0):int(y1) + 1, int(x0):int(x1) + 1]
+        lo, hi = np.percentile(crop, (1, 90))
+        contrast = np.clip((crop - lo) * (255.0 / max(hi - lo, 1)), 0, 255).astype(np.uint8)
+        k = max(int(size / 12), 1) | 1
+        variants = [
+            crop,
+            contrast,
+            cv2.GaussianBlur(contrast, (0, 0), size / 25),  # kopuk noktaları birleştirir
+            cv2.medianBlur(contrast, max(k, 3)),            # benekleri siler
+            cv2.erode(contrast, np.ones((k, k), np.uint8)),  # silik çizgileri kalınlaştırır
+        ]
+        alts = []
+        for v in variants:
+            ch, cw = v.shape
+            quad = np.array([[0, 0], [cw - 1, 0], [cw - 1, ch - 1], [0, ch - 1]], np.float32)
+            alts += _read_lines(v, [quad])
+        it["alts"] = [text for text, score in alts if text and float(score) >= 0.5]
+
+
+def _ocr_rapid_items(gray: np.ndarray) -> List[dict]:
+    """RapidOCR ile okur. Her satır için metin + kutu (düzeltilmiş görüntüde) döndürür."""
     try:
-        result, _ = _rapid_engine(img_rgb)
-        if not result:
-            return []
+        gray, boxes, sideways = _find_lines(_straighten(gray))
         items = []
-        for it in result:
-            if len(it) >= 2 and it[1]:
-                cx = cy = None
-                bbox = None
-                try:
-                    box = it[0]  # 4 nokta [[x,y],...]
-                    xs = [float(p[0]) for p in box]
-                    ys = [float(p[1]) for p in box]
-                    cx, cy = sum(xs) / len(xs), sum(ys) / len(ys)
-                    bbox = (min(xs), min(ys), max(xs), max(ys))
-                except Exception:
-                    pass
-                items.append({"text": it[1], "cx": cx, "cy": cy, "box": bbox})
+        for box, (text, score) in zip(boxes, _read_lines(gray, boxes)):
+            if text and float(score) >= 0.5:
+                x0, y0, x1, y1 = (float(v) for v in (*box[0], *box[2]))
+                items.append({"text": text, "cx": (x0 + x1) / 2, "cy": (y0 + y1) / 2,
+                              "box": (x0, y0, x1, y1), "sideways": sideways})
         return items
     except Exception as e:
-        log.debug(f"RapidOCR hatası: {e}")
+        log.warning(f"RapidOCR hatası: {e}")
         return []
 
 
-def _ocr_tess(img_rgb: np.ndarray, lang: str = "eng") -> str:
-    """Tesseract yedeği — RGB'yi griye çevirip kontrast/keskinleştirme uygular."""
+def _ocr_tess(gray: np.ndarray, lang: str = "eng") -> str:
+    """Tesseract yedeği — kontrast ve keskinleştirme uygular."""
     if not _TESSERACT_OK:
         return ""
     try:
-        img = Image.fromarray(img_rgb).convert("L")
+        img = Image.fromarray(gray)
         img = ImageEnhance.Contrast(img).enhance(2.2)
         img = img.filter(ImageFilter.SHARPEN)
         return pytesseract.image_to_string(
@@ -208,13 +375,13 @@ def _ocr_tess(img_rgb: np.ndarray, lang: str = "eng") -> str:
         return ""
 
 
-def _ocr_page_items(img_rgb: np.ndarray, lang: str = "en") -> List[dict]:
+def _ocr_page_items(gray: np.ndarray, lang: str = "en") -> List[dict]:
     """Birincil RapidOCR (konumlu), başarısız/yoksa Tesseract yedeği (konumsuz)."""
     if _RAPID_OK and not (_TESSERACT_OK and lang in _TESS_FIRST):
-        items = _ocr_rapid_items(img_rgb)
+        items = _ocr_rapid_items(gray)
         if items:
             return items
-    txt = _ocr_tess(img_rgb, TESS_LANGS.get(lang, "eng"))
+    txt = _ocr_tess(gray, TESS_LANGS.get(lang, "eng"))
     return [{"text": ln, "cx": None, "cy": None, "box": None}
             for ln in txt.splitlines() if ln.strip()]
 
@@ -256,6 +423,38 @@ def _line_items_from_words(page) -> List[dict]:
     return out
 
 
+def _looks_garbled(text: str) -> bool:
+    """Metin katmanı anlamsız görünüyor mu? Kesin değildir, _layer_matches ile doğrulanır."""
+    broken = sum(1 for c in text if c == "\ufffd" or "\ue000" <= c <= "\uf8ff" or (c < " " and c not in "\t\n\r"))
+    if broken > 0.03 * len(text):
+        return True
+    letters = re.findall("[A-Za-z]", text)
+    if len(letters) < 80:
+        return False
+    vowels = sum(c in "aeiouyAEIOUY" for c in letters) / len(letters)
+    return not 0.2 < vowels < 0.65
+
+
+def _layer_matches(layer: str, ocr_items: List[dict]) -> bool:
+    """Metin katmanındaki kelimeler sayfada gerçekten görünüyor mu?"""
+    seen = _normalize(" ".join(it["text"] for it in ocr_items))
+    words = {w for w in (_normalize(w) for w in layer.split()) if len(w) >= 4}
+    if len(seen) < 20 or not words:
+        return True  # karşılaştıracak bir şey yok, katmana güven
+    return sum(w in seen for w in words) >= 0.3 * len(words)
+
+
+def text_layer_garbled(page, lang: str = "en") -> bool:
+    """Sayfa düzgün görünüyor ama metin katmanı bozuk mu? (Eksik ya da yanlış karakter tablosu.)
+
+    Kopyalanan metin "&XVWRPHU" gibi çıkar; böyle sayfada metin katmanında arama sonuç vermez.
+    """
+    text = page.get_text()
+    if not _OCR_OK or not _looks_garbled(text):
+        return False
+    return not _layer_matches(text, _ocr_page_items(_render_page(page), lang))
+
+
 # ── Token eşleştirme ──────────────────────────────────────────────────────────
 
 def _find_all_matches(aranan_norm: str, items: List[dict]) -> List[dict]:
@@ -270,8 +469,11 @@ def _find_all_matches(aranan_norm: str, items: List[dict]) -> List[dict]:
         line = it.get("text", "")
         if not line.strip():
             continue
-        nline = _normalize(line)
-        cnt = nline.count(aranan_norm) if aranan_norm else 0
+        cnt = _normalize(line).count(aranan_norm) if aranan_norm else 0
+        if cnt <= 0:
+            # İkinci okumalardan biri kodu görmüşse onu kullan
+            line = next((a for a in it.get("alts", ()) if aranan_norm in _normalize(a)), "")
+            cnt = 1 if line else 0
         if cnt <= 0:
             continue
         # Kodu içeren temiz token'ları temsilci olarak topla
@@ -307,6 +509,29 @@ def _boxes_overlap(a, b) -> bool:
 
 
 # ── Paralel sayfa işleyici ────────────────────────────────────────────────────
+
+def _reread_near_misses(pdf_bytes: bytes, page_idx: int, items: List[dict], terms: List[str]) -> None:
+    """Aranan koda bir iki karakter uzak satırları daha dikkatli okur (yalnızca OCR sayfaları)."""
+    near = []
+    texts = [_normalize(it["text"]) for it in items]
+    for term in terms:
+        if len(term) < 5 or any(term in text for text in texts):
+            continue
+        limit = 1 if len(term) < 7 else 2
+        for it, text in zip(items, texts):
+            if "sideways" in it and "alts" not in it and it not in near and _edit_distance(text, term) <= limit:
+                near.append(it)
+    if not near:
+        return
+    try:
+        with FITZ_LOCK:
+            doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+            image = _render_page(doc[page_idx]).copy()
+            doc.close()
+        _reread(image, near[:_MAX_REREAD])
+    except Exception as ex:
+        log.warning(f"Sayfa {page_idx + 1} ikinci okuma hatası: {ex}")
+
 
 def _process_page(
     pdf_bytes: bytes,
@@ -348,8 +573,11 @@ def _process_page(
             # (Karıştırmak aynı kodu iki kez saydırıyordu: 1 metin + 1-2 OCR kutusu.)
             items = _line_items_from_words(page)
             image = None
-            # Zengin metin katmanı varsa dijital sayfadır, OCR atlanır.
-            if sum(len(it["text"]) for it in items) < _TEXT_LAYER_THRESHOLD and _OCR_OK:
+            # Zengin metin katmanı varsa dijital sayfadır, OCR atlanır. Katman bozuk
+            # görünüyorsa sayfa yine okunur ve hangisinin doğru olduğuna bakılır.
+            layer = page.get_text()
+            rich = sum(len(it["text"]) for it in items) >= _TEXT_LAYER_THRESHOLD
+            if _OCR_OK and (not rich or _looks_garbled(layer)):
                 try:
                     image = _render_page(page).copy()
                 except Exception as ex:
@@ -357,10 +585,14 @@ def _process_page(
             doc.close()
         if image is not None:
             try:
-                items = _ocr_page_items(image, lang)
+                read = _ocr_page_items(image, lang)
+                if not rich or not _layer_matches(layer, read):
+                    items = read
             except Exception as ex:
                 log.debug(f"Sayfa {page_num} OCR hatası: {ex}")
         _cache_put(cache_key, items)
+
+    _reread_near_misses(pdf_bytes, page_idx, items, list(norm_terms.values()))
 
     # Eşleşme kontrolü — her kodun TÜM geçişlerini topla, AYNI satırdaki çift
     # tespitleri (RapidOCR'ın üst üste binen kutuları) konuma göre ayıkla.

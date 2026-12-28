@@ -36,7 +36,7 @@ from fastapi.responses import (
     StreamingResponse,
 )
 
-from ocr_engine import FITZ_LOCK, pdf_ara, active_engine, tess_lang
+from ocr_engine import FITZ_LOCK, pdf_ara, active_engine, tess_lang, text_layer_garbled
 
 logging.basicConfig(level=logging.INFO)
 # Gizlilik: dosya adı, arama terimi veya belge içeriği LOGLANMAZ (sitede böyle söz veriyoruz).
@@ -678,7 +678,7 @@ def ocr_pdf_searchable(pdf: UploadFile = File(...), lang: str = Form("en")):
         for i in range(n):
             with FITZ_LOCK:
                 page = doc[i]
-                if len(page.get_text().strip()) >= 30:
+                if len(page.get_text().strip()) >= 30 and not text_layer_garbled(page, lang):
                     # Zaten gerçek metin katmanı var — dokunma
                     result.insert_pdf(doc, from_page=i, to_page=i)
                     continue
