@@ -1387,6 +1387,28 @@ def _is_scanned(page: fitz.Page) -> bool:
     return False
 
 
+def _find_quads(page: fitz.Page, term: str, case_sensitive: bool) -> list:
+    """Terimin sayfadaki yerleri. search_for harf büyüklüğüne bakmaz; istenirse burada elenir.
+
+    Yalnızca harf büyüklüğü farklı olduğu kesin olan eşleşme atılır. Emin olunamayan
+    eşleşme listede kalır, çünkü gizli bir metni açıkta bırakmak daha kötüdür.
+    """
+    quads = page.search_for(term, quads=True)
+    if not case_sensitive or not quads:
+        return quads
+    chars = [c for block in page.get_text("rawdict")["blocks"] for line in block.get("lines", [])
+             for span in line["spans"] for c in span["chars"]]
+    wanted = "".join(term.split())
+
+    def only_case_differs(quad):
+        found = "".join(c["c"] for c in chars
+                        if (fitz.Rect(c["bbox"]).tl + fitz.Rect(c["bbox"]).br) / 2 in quad.rect)
+        found = "".join(found.split())
+        return found not in wanted and found.casefold() in wanted.casefold()
+
+    return [q for q in quads if not only_case_differs(q)]
+
+
 @app.post("/tools/redact-pdf")
 @_pdf_job
 def redact_pdf(
@@ -1400,14 +1422,13 @@ def redact_pdf(
         raise HTTPException(400, "En az bir karartılacak metin girin.")
     doc = _validate_pdf(pdf.file.read())
     total_hits = 0
-    flags = 0 if case_sensitive else fitz.TEXT_DEHYPHENATE
     unsearched = [pg.number + 1 for pg in doc if _is_scanned(pg)]
     for pg in doc:
         # Tesseract'ın görünmez metni görüntüdeki kelimeden bir harf kadar kısadır;
         # genişletilmezse son harf açıkta kalır.
         ocr_layer = any("GlyphLess" in f[3] for f in pg.get_fonts())
         for term in term_list:
-            quads = pg.search_for(term, quads=True)
+            quads = _find_quads(pg, term, case_sensitive)
             for q in quads:
                 if ocr_layer:
                     r = q.rect
