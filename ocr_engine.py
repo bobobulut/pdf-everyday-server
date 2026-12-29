@@ -564,6 +564,27 @@ def _ocr_rapid_items(gray: np.ndarray) -> List[dict]:
         return []
 
 
+def render_for_ocr(page) -> np.ndarray:
+    """Sayfanın OCR için gri resmi (FITZ_LOCK altında çağrılır)."""
+    return _render_page(page).copy()
+
+
+def read_text_lines(gray: np.ndarray, lang: str = "en") -> Optional[List[tuple]]:
+    """render_for_ocr resmini aramanın okuduğu gibi okur: [(metin, dört köşe)].
+
+    Köşeler sayfanın göründüğü halde 0 ile 1 arasındadır (sol üst, sağ üst, sağ alt, sol alt;
+    yazı yönüne göre). Bu dilde arama RapidOCR kullanmıyorsa ya da hiçbir şey okunamadıysa None.
+    """
+    if not _RAPID_OK or (_TESSERACT_OK and lang in _TESS_FIRST):
+        return None
+    lines = []
+    for item in _ocr_rapid_items(gray):
+        x0, y0, x1, y1 = item["box"]
+        corners = (item["to_page"] @ np.float64([[x0, x1, x1, x0], [y0, y0, y1, y1], [1, 1, 1, 1]]))[:2].T
+        lines.append((str(item["text"]), [(float(x), float(y)) for x, y in corners]))
+    return lines or None
+
+
 def _ocr_tess(gray: np.ndarray, lang: str = "eng") -> List[dict]:
     """Tesseract yedeği — kontrast ve keskinleştirme uygular, satırları kelime yerleriyle verir."""
     if not _TESSERACT_OK:
