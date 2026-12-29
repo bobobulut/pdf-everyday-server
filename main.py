@@ -19,7 +19,9 @@ import re
 import shutil
 import subprocess
 import time
+import unicodedata
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import quote
@@ -39,7 +41,8 @@ from fastapi.responses import (
     StreamingResponse,
 )
 
-from ocr_engine import FITZ_LOCK, pdf_ara, active_engine, tess_lang, text_layer_garbled
+from ocr_engine import (FITZ_LOCK, pdf_ara, active_engine, tess_lang, text_layer_garbled,
+                        render_for_ocr, read_text_lines)
 
 logging.basicConfig(level=logging.INFO)
 # Gizlilik: dosya adı, arama terimi veya belge içeriği LOGLANMAZ (sitede böyle söz veriyoruz).
@@ -790,13 +793,108 @@ def _line_stretch(ratio: float, rotation: int):
     return fitz.Matrix(1, ratio) if rotation in (90, 270) else fitz.Matrix(ratio, 1)
 
 
+_OCR_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ocr-letters")
+
+# Görünmez metin katmanının yazı tipi: Türkçe ve Avrupa dillerinin harflerini taşır
+_LAYER_FONT_FILE = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+_LAYER_FONT = fitz.Font(fontfile=_LAYER_FONT_FILE) if os.path.exists(_LAYER_FONT_FILE) else None
+
+
+# Aramanın okuyucusu bu dillerin özel harflerini düz yazar (ş -> s, ß -> B); harfler Tesseract'tan alınır
+_ACCENT_LANGS = {"tr", "de", "fr", "es", "pt", "it"}
+_PLAIN_LETTERS = str.maketrans({"ß": "B", "ı": "i", "İ": "I", "ø": "o", "Ø": "O", "æ": "ae", "Æ": "AE", "œ": "oe", "Œ": "OE"})
+
+
+def _plain(word: str) -> str:
+    """Kelimenin özel harfsiz, küçük harfli hali: iki okumanın aynı kelime olup olmadığına bakmak için."""
+    word = unicodedata.normalize("NFKD", word.translate(_PLAIN_LETTERS))
+    return "".join(ch for ch in word if not unicodedata.combining(ch)).casefold()
+
+
+def _tess_words(gray, lang: str) -> list:
+    """Tesseract'ın özel harf içeren kelimeleri: [(orta x, orta y, kelime)], sayfanın eni ve boyu 1 sayılarak."""
+    import pytesseract
+    from PIL import Image as PILImage
+    try:
+        data = pytesseract.image_to_data(PILImage.fromarray(gray), lang=tess_lang(lang), timeout=60,
+                                         output_type=pytesseract.Output.DICT)
+    except Exception as e:
+        log.debug(f"Tesseract kelimeleri okunamadı: {e}")
+        return []
+    height, width = gray.shape[:2]
+    return [((left + w / 2) / width, (top + h / 2) / height, word.strip())
+            for left, top, w, h, word in zip(*(data[k] for k in ("left", "top", "width", "height", "text")))
+            if word.strip() and not word.isascii()]
+
+
+def _restore_letters(lines: list, words: list) -> list:
+    """Satırlardaki düz yazılmış kelimeleri, aynı yerde Tesseract'ın özel harfli okuduğu kelimeyle değiştirir.
+
+    Yalnızca özel harfler dışında aynı olan kelimeler değişir: rakamlar ve kodlar olduğu gibi kalır.
+    """
+    if not words:
+        return lines
+    out = []
+    for text, corners in lines:
+        (x0, y0), (x1, y1b), _, (_, y1) = corners
+        # Yalnızca düz duran satırlar: Tesseract sayfayı döndürmeden okur
+        if x1 - x0 <= 0 or y1 - y0 <= 0 or abs(y1b - y0) > 0.3 * (y1 - y0):
+            out.append((text, corners))
+            continue
+        near = [w for w in words if y0 <= w[1] <= y1 and x0 - 0.01 <= w[0] <= x1 + 0.01]
+        step = (x1 - x0) / max(len(text), 1)
+
+        def swap(found):
+            lead, core, tail = re.match(r"^(\W*)(.*?)(\W*)$", found.group(), re.S).groups()
+            left, right = x0 + (found.start() - 1) * step, x0 + (found.end() + 1) * step
+            for cx, _, word in near:
+                inner = word.strip(".,;:!?()[]{}\"'«»“”‘’")
+                if left <= cx <= right and inner and _plain(inner) in (_plain(core), _plain(core).replace("ss", "b")):
+                    return lead + inner + tail
+            return found.group()
+
+        out.append((re.sub(r"\S+", swap, text) if near else text, corners))
+    return out
+
+
+def _add_line_text_layer(page: fitz.Page, lines: list) -> None:
+    """Okunan satırları, görüntüdeki yerlerine ve yönlerine görünmez metin olarak yazar."""
+    width, height = page.rect.width, page.rect.height
+    page.insert_font(fontname="ocrtext", fontfile=_LAYER_FONT_FILE)
+    # Okuma sırası: yukarıdan aşağı, aynı hizadakiler soldan sağa (kopyalama ve Word'e çevirme için)
+    rows = []
+    for line in sorted(lines, key=lambda line: line[1][0][1]):
+        top, tall = line[1][0][1], abs(line[1][3][1] - line[1][0][1])
+        if rows and top - rows[-1][0] < 0.5 * max(tall, rows[-1][1]):
+            rows[-1][2].append(line)
+        else:
+            rows.append([top, tall, [line]])
+    lines = [line for row in rows for line in sorted(row[2], key=lambda line: line[1][0][0])]
+    for text, corners in lines:
+        # Köşeler görünen sayfaya göredir; yazı döndürülmemiş sayfanın koordinatlarında eklenir
+        tl, tr, _, bl = (fitz.Point(x * width, y * height) * page.derotation_matrix for x, y in corners)
+        along, down = tr - tl, bl - tl
+        text = "".join(ch if _LAYER_FONT.has_glyph(ord(ch)) else " " for ch in text).strip()
+        size = abs(down) * 0.8
+        if not text or abs(along) < 1 or size < 2:
+            continue
+        natural = _LAYER_FONT.text_length(text, fontsize=size)
+        if natural <= 0:
+            continue
+        origin = bl - down * 0.22   # taban çizgisi, kutunun altından biraz yukarıda
+        turn = fitz.Matrix(-math.degrees(math.atan2(along.y, along.x)))
+        page.insert_text(origin, text, fontname="ocrtext", fontsize=size, render_mode=3,
+                         morph=(origin, fitz.Matrix(abs(along) / natural, 1) * turn))
+
+
 @app.post("/tools/ocr-pdf")
 def ocr_pdf_searchable(pdf: UploadFile = File(...), lang: str = Form("en")):
     """Taranmış PDF'e görünmez OCR metin katmanı ekler → aranabilir/seçilebilir PDF.
 
     Metin katmanı zaten olan sayfalar olduğu gibi kopyalanır; yalnızca görüntü
-    sayfaları OCR'lanır (Tesseract'ın searchable-PDF çıktısı sayfa sayfa
-    birleştirilir). Görünüm piksel piksel aynı kalır — metin görünmezdir.
+    sayfaları okunur. Sayfa, aramanın okuduğu gibi okunur ve satırlar sayfanın
+    kendisine görünmez metin olarak eklenir; Çince, Japonca, Korece ve bu okumanın
+    sonuç vermediği sayfalar Tesseract ile okunur.
     """
     import pytesseract
     from PIL import Image as PILImage
@@ -819,6 +917,30 @@ def ocr_pdf_searchable(pdf: UploadFile = File(...), lang: str = Form("en")):
                     # Zaten gerçek metin katmanı var — dokunma
                     result.insert_pdf(doc, from_page=i, to_page=i)
                     continue
+                had_text = bool(page.get_text().strip())
+                gray = render_for_ocr(page) if _LAYER_FONT and lang not in _CID_FONTS else None
+            # Önce aramanın okuduğu gibi okunur: lekeli, çizgili ve eğik taramalarda Tesseract'tan iyidir
+            lines = None
+            if gray is not None:
+                # Tesseract ayrı bir süreçtir: iki okuma aynı anda çalışır
+                letters = _OCR_POOL.submit(_tess_words, gray, lang) if lang in _ACCENT_LANGS else None
+                lines = read_text_lines(gray, lang)
+                if letters is not None:
+                    words = letters.result()
+                    lines = _restore_letters(lines, words) if lines else None
+            if lines:
+                with FITZ_LOCK:
+                    if had_text:
+                        # Bozuk metin katmanı sayfada kalmasın: sayfa resim olarak yeniden kurulur
+                        pix, _ = _page_pixmap(page, 200)
+                        new = result.new_page(width=page.rect.width, height=page.rect.height)
+                        _put_page_image(result, new, pix)
+                    else:
+                        result.insert_pdf(doc, from_page=i, to_page=i)
+                    _add_line_text_layer(result[-1], lines)
+                ocr_count += 1
+                continue
+            with FITZ_LOCK:
                 pix, dpi = _page_pixmap(page, 200)
                 img = PILImage.frombytes("RGB", (pix.width, pix.height), pix.samples)
             if lang in _CID_FONTS:
@@ -849,6 +971,10 @@ def ocr_pdf_searchable(pdf: UploadFile = File(...), lang: str = Form("en")):
     stem = Path(pdf.filename).stem if pdf.filename else "document"
     log.info(f"OCR→PDF | {n} sayfa, {ocr_count} OCR'landı")
     with FITZ_LOCK:
+        try:
+            result.subset_fonts()   # yazı tipinin yalnızca kullanılan harfleri dosyada kalır
+        except Exception as e:
+            log.debug(f"Yazı tipi küçültülemedi: {e}")
         return _pdf_response(result, f"{stem}_searchable.pdf")
 
 
