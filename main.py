@@ -800,8 +800,7 @@ _LAYER_FONT_FILE = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 _LAYER_FONT = fitz.Font(fontfile=_LAYER_FONT_FILE) if os.path.exists(_LAYER_FONT_FILE) else None
 
 
-# Aramanın okuyucusu bu dillerin özel harflerini düz yazar (ş -> s, ß -> B); harfler Tesseract'tan alınır
-_ACCENT_LANGS = {"tr", "de", "fr", "es", "pt", "it"}
+# Aramanın okuyucusu özel harfleri düz yazar (ş -> s, ß -> B); harfler Tesseract'tan alınır
 _PLAIN_LETTERS = str.maketrans({"ß": "B", "ı": "i", "İ": "I", "ø": "o", "Ø": "O", "æ": "ae", "Æ": "AE", "œ": "oe", "Œ": "OE"})
 
 
@@ -812,7 +811,7 @@ def _plain(word: str) -> str:
 
 
 def _tess_words(gray, lang: str) -> list:
-    """Tesseract'ın özel harf içeren kelimeleri: [(orta x, orta y, kelime)], sayfanın eni ve boyu 1 sayılarak."""
+    """Tesseract'ın kelimeleri: [(orta x, orta y, kelime)], sayfanın eni ve boyu 1 sayılarak."""
     import pytesseract
     from PIL import Image as PILImage
     try:
@@ -824,13 +823,14 @@ def _tess_words(gray, lang: str) -> list:
     height, width = gray.shape[:2]
     return [((left + w / 2) / width, (top + h / 2) / height, word.strip())
             for left, top, w, h, word in zip(*(data[k] for k in ("left", "top", "width", "height", "text")))
-            if word.strip() and not word.isascii()]
+            if word.strip()]
 
 
 def _restore_letters(lines: list, words: list) -> list:
-    """Satırlardaki düz yazılmış kelimeleri, aynı yerde Tesseract'ın özel harfli okuduğu kelimeyle değiştirir.
+    """Satırları Tesseract'ın aynı yerdeki kelimeleriyle düzeltir: özel harfler ve kelime aralıkları.
 
-    Yalnızca özel harfler dışında aynı olan kelimeler değişir: rakamlar ve kodlar olduğu gibi kalır.
+    Aramanın okuyucusu ş yerine s yazar ve bazen kelimeleri bitişik okur ("noticeperiod"). Bir kelime
+    yalnızca harfleri ve rakamları aynı kalıyorsa değişir: rakamlar ve kodlar olduğu gibi kalır.
     """
     if not words:
         return lines
@@ -847,11 +847,34 @@ def _restore_letters(lines: list, words: list) -> list:
         def swap(found):
             lead, core, tail = re.match(r"^(\W*)(.*?)(\W*)$", found.group(), re.S).groups()
             left, right = x0 + (found.start() - 1) * step, x0 + (found.end() + 1) * step
-            for cx, _, word in near:
+            inside = sorted(w for w in near if left <= w[0] <= right)
+            for _, _, word in inside:
                 inner = word.strip(".,;:!?()[]{}\"'«»“”‘’")
-                if left <= cx <= right and inner and _plain(inner) in (_plain(core), _plain(core).replace("ss", "b")):
+                if not inner.isascii() and _plain(inner) in (_plain(core), _plain(core).replace("ss", "b")):
                     return lead + inner + tail
-            return found.group()
+            # Bitişik okunan kelimeler ("noticeperiod"): Tesseract aynı yerde art arda iki kelimeyi aynı
+            # harflerle okuduysa aralarına boşluk konur. Yalnızca en az üç harfli, rakamsız kelimeler
+            # sayılır: kodlar bölünmez, harfler aramanın okuduğu gibi kalır.
+            token = found.group()
+            flat, at = "", []
+            for k, ch in enumerate(token):
+                piece = re.sub(r"[\W_]", "", _plain(ch))
+                flat += piece
+                at += [k] * len(piece)
+            breaks, cursor, last_end = set(), 0, None
+            for _, _, word in inside:
+                part = re.sub(r"[\W_]", "", _plain(word))
+                if len(part) < 3 or not part.isalpha():
+                    last_end = None
+                    continue
+                where = flat.find(part, cursor)
+                if where < 0:
+                    last_end = None
+                    continue
+                if where == last_end and token[at[where] - 1] != " ":
+                    breaks.add(at[where])
+                cursor = last_end = where + len(part)
+            return "".join((" " if k in breaks else "") + ch for k, ch in enumerate(token))
 
         out.append((re.sub(r"\S+", swap, text) if near else text, corners))
     return out
@@ -923,7 +946,7 @@ def ocr_pdf_searchable(pdf: UploadFile = File(...), lang: str = Form("en")):
             lines = None
             if gray is not None:
                 # Tesseract ayrı bir süreçtir: iki okuma aynı anda çalışır
-                letters = _OCR_POOL.submit(_tess_words, gray, lang) if lang in _ACCENT_LANGS else None
+                letters = _OCR_POOL.submit(_tess_words, gray, lang)
                 lines = read_text_lines(gray, lang)
                 if letters is not None:
                     words = letters.result()
